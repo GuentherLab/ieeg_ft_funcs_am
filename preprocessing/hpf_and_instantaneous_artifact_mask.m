@@ -18,6 +18,29 @@ D_out = D;
 
 og_sig = cat(2, D_out.trial{:});                             % og_sig contains an electrodes*timepoints matrix of "original values"
 
+%% AM added this section (copied from clean_mask_hpf_notch_filter) 
+if cfg.add_mask
+    if ischar(cfg.mask_table) || isstring(cfg.mask_table)
+        added_mask_table = readtable(cfg.mask_table, "FileType","text",'Delimiter', '\t');
+    else
+        added_mask_table = cfg.mask_table;
+    end
+
+    % convert global time to samples
+    added_mask_table.starts_idx = zeros(size(added_mask_table.starts));
+    added_mask_table.ends_idx = zeros(size(added_mask_table.ends));
+    for i_t = 1:size(added_mask_table,1)
+        [~, added_mask_table.starts_idx(i_t)] = min(abs(added_mask_table.starts(i_t) - D_out.time{1}));
+        [~, added_mask_table.ends_idx(i_t)] = min(abs(added_mask_table.ends(i_t) - D_out.time{1}));
+    end
+
+    % for each electrode, set value to zero from starts:end
+    for i_t = 1:size(added_mask_table,1)
+        og_sig(strcmp(D_out.label, added_mask_table.label(i_t)), added_mask_table.starts_idx(i_t):added_mask_table.ends_idx(i_t)) = 0;
+    end
+end
+%% end of added section
+
 % IDENTIFY POTENTIAL OUTLIERS (as samples where diff_sig > Q3 + n_thr * IQR, or diff_sig < Q1 - n_thr * IQR)
 diff_sig = diff(og_sig,1,2);                                % diff_sig contains an electrodes*(timepoints-1) matrix of differences (temporal derivative)
 m = 2*round(cfg.spike_dur*D_out.fsample/2) + 1; % force m to be odd
@@ -34,29 +57,8 @@ og_sig = cumsum([zeros(size(diff_sig,1),1), diff_sig],2);   % reconstructs origi
 
 
 
-%% AM added this section (copied from clean_mask_hpf_notch_filter.m for optional masking - ....check w/ Rohan - why is the mask applied here and not earlier?  
-if cfg.add_mask
-    if ischar(cfg.mask_table) || isstring(cfg.mask_table)
-        added_mask_table = readtable(cfg.mask_table, "FileType","text",'Delimiter', '\t');
-    else
-        added_mask_table = cfg.mask_table;
-    end
 
-    % convert global time to samples
-    added_mask_table.starts_idx = zeros(size(added_mask_table.starts));
-    added_mask_table.ends_idx = zeros(size(added_mask_table.ends));
-    for i_t = 1:size(added_mask_table,1)
-        [~, added_mask_table.starts_idx(i_t)] = min(abs(added_mask_table.starts(i_t) - D_out.time{1}));
-        [~, added_mask_table.ends_idx(i_t)] = min(abs(added_mask_table.ends(i_t) - D_out.time{1}));
-    end
-    
-    % for each electrode, set value to zero from starts:end
-    for i_t = 1:size(added_mask_table,1)
-        og_sig(strcmp(D_out.label, added_mask_table.label(i_t)), added_mask_table.starts_idx(i_t):added_mask_table.ends_idx(i_t)) = 0;
-    end
 
-end
-%% end of added section
 %% 
 
 % HPF

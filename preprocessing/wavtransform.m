@@ -1,6 +1,6 @@
 function [Dtf] = wavtransform(cfg, D)
 %%
-% adapted by Rohan from bml_wavtransform
+% adapted by Rohan Deshpande from bml_wavtransform
 %   Performs a wavelet transform on timeseries in D.trial. Spectral
 %   decomposition is performed trial-wise, and only the amplitude is
 %   returned unless the keep_phase flag is 'yes'. If keep_amp is set to
@@ -9,7 +9,7 @@ function [Dtf] = wavtransform(cfg, D)
 %   contains wavelet amplitudes [time x freq x channel].
 %
 %   Use as 
-%     [Dtf] = bml_wavtransform(cfg, D)
+%     [Dtf] = wavtransform(cfg, D)
 %
 % Inputs:
 %   D               fieldptrip object containing timeseries to transform.
@@ -37,13 +37,13 @@ function [Dtf] = wavtransform(cfg, D)
 %                   defaults to closest valid freq to 2*max(cfg.fq)/width
 
 if ~exist('D','var')
-    error('bml_wavtransform: cfg variable must contain fieldtrip data object.\n');
+    error('wavtransform: cfg variable must contain fieldtrip data object.\n');
 end
 
 if isfield(cfg, 'fq')
     fq = cfg.fq;
 else
-    error('bml_wavtransform: cfg variable must contain a vector of frequencies.\n');
+    error('wavtransform: cfg variable must contain a vector of frequencies.\n');
 end
 
 if isfield(cfg, 'padding')
@@ -70,7 +70,7 @@ if isfield(cfg, 'keep_amp')
 else
     keep_amp = true;
 end
-keep_power = bml_getopt_single(cfg,'keep_power',0);
+keep_power = field_default('cfg','keep_power','yes'); 
 
 if isfield(cfg, 'width')
     width = cfg.width;
@@ -91,11 +91,11 @@ else
   error('length of width should be 1 or equal to length of fq');
 end
 downsample_freq = 2.*max_fq/max_fq_width; %default downsample freq
-downsample_freq = bml_getopt(cfg,'downsample_freq',downsample_freq);
+downsample_freq = field_default('cfg','downsample_freq',downsample_freq);
 downsample_factor = round(D.fsample/downsample_freq);
 downsample_freq = D.fsample/downsample_factor;
 
-ds = bml_getopt_single(cfg,'downsample','no');
+ds = field_default('cfg','downsample','no'); 
 if ismember(ds,{'average'}) && keep_phase
   error('cannot keep phases and downsample with the average method');
 end
@@ -108,7 +108,7 @@ Dtf.freq = fq;
 Dtf.dimord = 'channel_time_freq';
 Dtf.trial = {};
 for tr = 1:length(D.trial)
-    fprintf('bml_wavtransform: trial %d\n', tr);
+    fprintf('wavtransform: trial %d\n', tr);
     %     % pre-allocate trial
     %     Dtf.trial{tr} = zeros([size(D.trial{tr},2), ...
     %         length(fq), ...
@@ -160,4 +160,63 @@ if ismember(ds, {'average','filter'})
   fprintf('downsample to %f using the %s method \n',round(downsample_freq,1),ds);
   Dtf.fsample = downsample_freq;
 end
+end
 
+
+function Fs = bml_getFs(cfg, raw)    
+    % BML_GETFS returns the sampling frequency of a raw object
+    %
+    % Use as
+    %   Fs = bml_getFs(cfg, raw)
+    %   Fs = bml_getFs(raw)
+    %
+    % cfg - configuration structure with fields
+    % cfg.timetol - tolerance in absolute time (s)
+    % cfg.reltimetol - tolerance in relative time 
+    % raw - ft_datatype_raw object
+    %
+    % returns a double with the sampling rate
+    
+    if ~exist('raw','var')  
+        raw=cfg;
+        cfg=[];
+    end
+    
+    timetol = field_default('cfg','timetol',1e-9);
+    reltimetol = field_default('cfg','reltimetol',1e-4);
+    freqsignif = field_default('cfg','freqsignif',4);
+    
+    %checking within trial consistency
+    timetol_offenders = [];
+    reltimetol_offenders = [];
+    median_dt = nan(1,length(raw.time));
+    for t=1:length(raw.time)
+        dts = diff(raw.time{t});
+        median_dt(t)=median(dts);
+        if range(dts) > timetol
+            timetol_offenders = [timetol_offenders, t];
+        end
+        if range(dts)/median_dt(t) > reltimetol
+            reltimetol_offenders = [reltimetol_offenders, t];
+        end
+    end
+    
+    if ~isempty(timetol_offenders)
+        warning("trials %s don't comply with timetol of %f",toString(timetol_offenders),timetol)
+    end
+    if ~isempty(reltimetol_offenders)
+        warning("trials %s don't comply with reltimetol of %f",toString(reltimetol_offenders),reltimetol)
+    end
+    
+    mean_median_dt = mean(median_dt);
+    
+    %checking across trials consistency
+    if range(median_dt) > timetol
+        warning("timetol violated across trials")
+    end
+    if range(median_dt)/mean_median_dt > reltimetol
+        warning("reltimetol violated across trials")
+    end
+    
+    Fs = round(1/mean_median_dt,freqsignif,'signif');
+end

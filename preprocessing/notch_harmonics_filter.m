@@ -51,8 +51,9 @@ D1 = D_in;
 nTrials = numel(D_in.trial);
 nSamples_per_trl = cellfun(@(x) size(x, 2), D_in.trial);
 
-nSamples2_vec = round(floor(nSamples_per_trl .* cfg.dftfreq(1) ./ Fs) .* Fs ./ cfg.dftfreq(1));
-nSamples2_vec = round(floor(nSamples2_vec .* cfg.dftfreq(1) ./ Fs) .* Fs ./ cfg.dftfreq(1));
+% Exact integer number of 60 Hz cycles (25 samples @ 250 Hz; 50 samples @ 1000 Hz)
+cycle_block = Fs / gcd(round(Fs), round(cfg.dftfreq(1)));
+nSamples2_vec = floor(nSamples_per_trl ./ cycle_block) .* cycle_block;
 
 for iTrl = 1:nTrials
     nSmp2 = nSamples2_vec(iTrl);
