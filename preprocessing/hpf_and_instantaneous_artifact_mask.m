@@ -41,7 +41,7 @@ if cfg.add_mask
 end
 %% end of added section
 
-% IDENTIFY POTENTIAL OUTLIERS (as samples where diff_sig > Q3 + n_thr * IQR, or diff_sig < Q1 - n_thr * IQR)
+%% IDENTIFY POTENTIAL OUTLIERS (as samples where diff_sig > Q3 + n_thr * IQR, or diff_sig < Q1 - n_thr * IQR)
 diff_sig = diff(og_sig,1,2);                                % diff_sig contains an electrodes*(timepoints-1) matrix of differences (temporal derivative)
 m = 2*round(cfg.spike_dur*D_out.fsample/2) + 1; % force m to be odd
 diff_sig_smoothed = convn(diff_sig(:,max(1,min(size(diff_sig,2),1-(m-1)/2:size(diff_sig,2)+(m-1)/2))), hanning(m)', 'valid');
@@ -59,9 +59,7 @@ og_sig = cumsum([zeros(size(diff_sig,1),1), diff_sig],2);   % reconstructs origi
 
 
 
-%% 
-
-% HPF
+%%  HPF
 k = 1/(1 + 2*pi*cfg.f_c/D_out.fsample); % first order IIR
 for n=2:size(og_sig,2)
     og_sig(:,n) = k*og_sig(:,n-1) + k*diff_sig(:,n-1); % HPF
