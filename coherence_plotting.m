@@ -28,12 +28,23 @@ function op_out = coherence_plotting(coh, op)
 %                                          Accepts flat cell arrays, N x 2 cell arrays, or struct arrays.
 %           .smooth_timecourse_width_sec : Scalar (default 0); if > 0, applies moving smoothing over window size in seconds
 %           .smooth_timecourse_method    : String - 'mean' (default) or 'median' specifying smoothing filter type
+%           .significance_method         : Method for timecourse error bars & condition comparison across time:
+%                                            'compare_subject_means'        - Aggregate pairs within subject; within-subject SEM & RM-ANOVA/paired t-test (default)
+%                                            'lme_with_subj_elc_covariates' - Linear mixed-effects model with crossed subject & electrode random intercepts
+%                                            'permute_subj'                 - Subject-level cluster bootstrap CIs & within-subject label-shuffle cluster test
+%                                            'permute_subj_and_elc'         - Hierarchical subject + electrode bootstrap CIs & within-subject label-shuffle cluster test
+%           .sig_alpha                   : Significance level alpha for condition comparison bars (default 0.05)
+%           .n_perms                     : Number of bootstrap/permutation iterations for 'permute_*' methods (default 1000)
+%           .bootstrap_ci                : Confidence interval percentage for bootstrap error bars - 68 (default, ~1 SEM) or 95
+%           .stats_time_step_sec         : Temporal evaluation grid step (sec) for LME fits (default 0.05; 0 = every sample)
+%           .fdr_correct                 : Logical (default true); applies Benjamini-Hochberg FDR correction for parametric tests
 %
 % Outputs:
 %   op_out - Output structure containing:
 %           .figs                : Array of created figure handles
 %           .op                  : Parsed options structure
 %           .canonical_pairs     : Unique canonical region pairs plotted
+%           .stats               : Struct array of timecourse means, error bounds, p-values, and significance masks
 
 %% =======================================================================
 %% 1. DEFAULT OPTION ASSIGNMENTS & INPUT VALIDATION
@@ -79,6 +90,40 @@ valid_smooth_methods = {'mean', 'median'};
 if ~ismember(lower(string(op.smooth_timecourse_method)), valid_smooth_methods)
     error('coherence_plotting:InvalidSmoothMethod', ...
         'Invalid op.smooth_timecourse_method ''%s''. Valid options: ''mean'', ''median''.', string(op.smooth_timecourse_method));
+end
+
+% Statistical / error bar method validation
+if ~isfield(op, 'significance_method') || isempty(op.significance_method)
+    op.significance_method = 'compare_subject_means';
+end
+
+valid_sig_methods = {'compare_subject_means', 'lme_with_subj_elc_covariates', ...
+                     'permute_subj', 'permute_subj_and_elc'};
+if ~ismember(char(op.significance_method), valid_sig_methods)
+    error('coherence_plotting:InvalidSignificanceMethod', ...
+        ['Invalid op.significance_method ''%s''. Valid options: ' ...
+         '''compare_subject_means'', ''lme_with_subj_elc_covariates'', ''permute_subj'', ''permute_subj_and_elc''.'], ...
+        char(op.significance_method));
+end
+
+if ~isfield(op, 'sig_alpha') || isempty(op.sig_alpha)
+    op.sig_alpha = 0.05;
+end
+
+if ~isfield(op, 'n_perms') || isempty(op.n_perms)
+    op.n_perms = 1000;
+end
+
+if ~isfield(op, 'bootstrap_ci') || isempty(op.bootstrap_ci)
+    op.bootstrap_ci = 68;
+end
+
+if ~isfield(op, 'stats_time_step_sec') || isempty(op.stats_time_step_sec)
+    op.stats_time_step_sec = 0.05;
+end
+
+if ~isfield(op, 'fdr_correct') || isempty(op.fdr_correct)
+    op.fdr_correct = true;
 end
 
 % Normalization method validation
@@ -134,10 +179,14 @@ end
 
 % Canonize region pairs (Directionality invariant: order does not matter)
 canonical_pairs = strings(npairs, 1);
+canonical_reg1 = strings(npairs, 1);
+canonical_reg2 = strings(npairs, 1);
 for i = 1:npairs
     r1 = char(coh.region(i, 1));
     r2 = char(coh.region(i, 2));
     sorted_regs = sort({r1, r2});
+    canonical_reg1(i) = string(sorted_regs{1});
+    canonical_reg2(i) = string(sorted_regs{2});
     canonical_pairs(i) = sprintf('%s - %s', sorted_regs{1}, sorted_regs{2});
 end
 
@@ -394,6 +443,8 @@ npair_types = length(unique_canonical_pairs);
 
 fig_handles = [];
 fig_counter = 0;
+stats_results = struct([]);
+stat_entry_idx = 0;
 
 switch op.norm_method
     case 'zscore_atanh'
@@ -417,7 +468,8 @@ if op.show_canon_timecourses && op.single_timecourse_fig
     set(h_fig_single_tc, 'WindowState', 'maximized');
     fig_handles = [fig_handles; h_fig_single_tc];
     
-    sgtitle(sprintf('Canonical Band Timecourses  |  Sync Event: %s', op.sync_event), ...
+    sgtitle(sprintf('Canonical Band Timecourses  |  Sync Event: %s  |  Stats: %s', ...
+        op.sync_event, op.significance_method), ...
         'FontSize', 14, 'FontWeight', 'bold', 'Interpreter', 'none');
     
     % Default to 3 columns if 3 or more total plots exist across all pairs and bands
@@ -434,6 +486,29 @@ for r = 1:npair_types
     
     matching_pair_indices = find(strcmp(canonical_pairs, reg_pair_label) & valid_pair_mask);
     n_matching = length(matching_pair_indices);
+    
+    % Extract subject and aligned electrode identities per pair (for hierarchical / LME models)
+    pair_subs = cellstr(string(coh.sub(matching_pair_indices)));
+    pair_elec1 = cell(n_matching, 1);
+    pair_elec2 = cell(n_matching, 1);
+    target_r1 = canonical_reg1(matching_pair_indices(1));
+    
+    for ip = 1:n_matching
+        p_idx = matching_pair_indices(ip);
+        s_str = pair_subs{ip};
+        r_row1 = string(coh.region(p_idx, 1));
+        c_row1 = string(coh.chan(p_idx, 1));
+        c_row2 = string(coh.chan(p_idx, 2));
+        
+        if r_row1 == target_r1
+            pair_elec1{ip} = sprintf('%s:%s', s_str, char(c_row1));
+            pair_elec2{ip} = sprintf('%s:%s', s_str, char(c_row2));
+        else
+            pair_elec1{ip} = sprintf('%s:%s', s_str, char(c_row2));
+            pair_elec2{ip} = sprintf('%s:%s', s_str, char(c_row1));
+        end
+    end
+    n_unique_subs = numel(unique(pair_subs));
     
     cond_matrices = cell(nconds, 1);
     pair_cond_matrices = cell(nconds, 1);
@@ -506,8 +581,8 @@ for r = 1:npair_types
         set(h_fig_hm, 'WindowState', 'maximized');
         fig_handles = [fig_handles; h_fig_hm];
         
-        sgtitle(sprintf('Region Pair: %s  |  Sync Event: %s  (N = %d pairs)', ...
-            reg_pair_label, op.sync_event, n_matching), ...
+        sgtitle(sprintf('Region Pair: %s  |  Sync Event: %s  (N = %d pairs, %d subs)', ...
+            reg_pair_label, op.sync_event, n_matching, n_unique_subs), ...
             'FontSize', 14, 'FontWeight', 'bold', 'Interpreter', 'none');
         
         N_cols = min(3, nconds);
@@ -605,8 +680,8 @@ for r = 1:npair_types
             set(h_fig_tc, 'WindowState', 'maximized');
             fig_handles = [fig_handles; h_fig_tc];
             
-            sgtitle(sprintf('Region Pair: %s  |  Sync Event: %s  (N = %d pairs)', ...
-                reg_pair_label, op.sync_event, n_matching), ...
+            sgtitle(sprintf('Region Pair: %s  |  Sync Event: %s  (N = %d pairs, %d subs  |  Stats: %s)', ...
+                reg_pair_label, op.sync_event, n_matching, n_unique_subs, op.significance_method), ...
                 'FontSize', 14, 'FontWeight', 'bold', 'Interpreter', 'none');
             
             N_cols_tc = min(3, n_canon_bands);
@@ -644,7 +719,8 @@ for r = 1:npair_types
             
             band_freq_mask = (freq_vec >= b_fmin) & (freq_vec <= b_fmax);
             
-            h_lines = zeros(nconds, 1);
+            % Extract & smooth pair-level band timecourses per condition: {nconds x 1} of [n_matching x ntimes]
+            pair_tc_by_cond = cell(nconds, 1);
             for c = 1:nconds
                 if any(band_freq_mask)
                     p_norm = pair_cond_matrices{c};
@@ -666,38 +742,85 @@ for r = 1:npair_types
                         end
                     end
                 end
+                pair_tc_by_cond{c} = pair_tc_matrix;
+            end
+            
+            % Compute condition traces, hierarchical/model error bars, and condition comparison statistics
+            band_stats = compute_coherence_stats(...
+                pair_tc_by_cond, pair_subs, pair_elec1, pair_elec2, time_vec, op);
+            
+            % Store stats in output struct
+            stat_entry_idx = stat_entry_idx + 1;
+            stats_results(stat_entry_idx).region_pair = char(reg_pair_label);
+            stats_results(stat_entry_idx).band = b_name;
+            stats_results(stat_entry_idx).freq_range = [b_fmin, b_fmax];
+            stats_results(stat_entry_idx).method = char(op.significance_method);
+            stats_results(stat_entry_idx).time = time_vec;
+            stats_results(stat_entry_idx).mean_tc = band_stats.mean_tc;
+            stats_results(stat_entry_idx).lower_tc = band_stats.lower_tc;
+            stats_results(stat_entry_idx).upper_tc = band_stats.upper_tc;
+            stats_results(stat_entry_idx).p_raw = band_stats.p_raw;
+            stats_results(stat_entry_idx).p_corr = band_stats.p_corr;
+            stats_results(stat_entry_idx).sig_mask = band_stats.sig_mask;
+            stats_results(stat_entry_idx).n_pairs = n_matching;
+            stats_results(stat_entry_idx).n_subjects = n_unique_subs;
+            
+            % Plot shaded error regions and mean traces
+            h_lines = zeros(nconds, 1);
+            for c = 1:nconds
+                mean_tc = band_stats.mean_tc(c, :);
+                lE = band_stats.lower_tc(c, :);
+                uE = band_stats.upper_tc(c, :);
                 
-                mean_tc = mean(pair_tc_matrix, 1, 'omitnan');
-                if n_matching > 1
-                    std_tc = std(pair_tc_matrix, 0, 1, 'omitnan');
-                    n_valid = sum(~isnan(pair_tc_matrix), 1);
-                    sem_tc = std_tc ./ sqrt(n_valid);
-                    sem_tc(isnan(sem_tc)) = 0;
-                else
-                    sem_tc = zeros(1, ntimes);
+                valid_t = ~isnan(mean_tc) & ~isnan(lE) & ~isnan(uE);
+                if any(valid_t)
+                    t_sub = time_vec_col(valid_t);
+                    x_patch = [t_sub; flipud(t_sub)];
+                    y_patch = [uE(valid_t)'; flipud(lE(valid_t)')];
+                    
+                    fill(x_patch, y_patch, cond_colors(c, :), ...
+                        'FaceAlpha', 0.2, 'EdgeColor', 'none', 'HandleVisibility', 'off');
                 end
-                
-                x_patch = [time_vec_col; flipud(time_vec_col)];
-                uE = mean_tc(:) + sem_tc(:);
-                lE = mean_tc(:) - sem_tc(:);
-                y_patch = [uE; flipud(lE)];
-                
-                fill(x_patch, y_patch, cond_colors(c, :), ...
-                    'FaceAlpha', 0.2, 'EdgeColor', 'none', 'HandleVisibility', 'off');
                 
                 h_lines(c) = plot(time_vec, mean_tc, 'LineWidth', 1.8, 'Color', cond_colors(c, :));
             end
             
             xline(0, ':k', 'LineWidth', 1.2);
-            hold off;
             grid on;
             axis tight;
+            
+            % Adjust y-limits slightly and plot horizontal significance bar if significant timepoints exist
+            all_y = [band_stats.lower_tc(:); band_stats.upper_tc(:)];
+            y_min = min(all_y, [], 'omitnan');
+            y_max = max(all_y, [], 'omitnan');
+            
+            legend_handles = h_lines;
+            legend_entries = cond_labels;
+            
+            if ~isempty(y_min) && ~isempty(y_max) && ~isnan(y_min) && ~isnan(y_max) && y_max > y_min
+                y_span = y_max - y_min;
+                y_lim_low = y_min - 0.08 * y_span;
+                y_lim_high = y_max + 0.04 * y_span;
+                ylim([y_lim_low, y_lim_high]);
+                
+                if any(band_stats.sig_mask)
+                    y_sig = y_min - 0.04 * y_span;
+                    sig_y_vec = nan(size(time_vec));
+                    sig_y_vec(band_stats.sig_mask) = y_sig;
+                    h_sig = plot(time_vec, sig_y_vec, 'k.-', 'LineWidth', 3.2, 'MarkerSize', 8);
+                    legend_handles = [legend_handles; h_sig];
+                    legend_entries = [legend_entries; {sprintf('p < %g', op.sig_alpha)}];
+                end
+            end
+            
+            hold off;
             
             ylabel_str = sprintf('Coherence [%s, %g-%g Hz]', b_name, b_fmin, b_fmax);
             ylabel(ylabel_str, 'FontSize', 10, 'FontWeight', 'bold');
             
             if op.single_timecourse_fig
-                title(sprintf('%s | %s (%g - %g Hz)', reg_pair_label, b_name, b_fmin, b_fmax), ...
+                title(sprintf('%s | %s (%g - %g Hz) [N=%d pairs, %d subs]', ...
+                    reg_pair_label, b_name, b_fmin, b_fmax, n_matching, n_unique_subs), ...
                     'FontSize', 11, 'FontWeight', 'bold', 'Interpreter', 'none');
             else
                 title(sprintf('%s (%g - %g Hz)', b_name, b_fmin, b_fmax), ...
@@ -708,7 +831,7 @@ for r = 1:npair_types
                 xlabel(sprintf('Time after %s (s)', op.sync_event), 'FontSize', 11, 'Interpreter', 'none');
             end
             
-            legend(h_lines, cond_labels, 'Interpreter', 'none', 'Location', 'best');
+            legend(legend_handles, legend_entries, 'Interpreter', 'none', 'Location', 'best');
         end
     end
 end
@@ -716,6 +839,7 @@ end
 op_out.figs = fig_handles;
 op_out.op = op;
 op_out.canonical_pairs = unique_canonical_pairs;
+op_out.stats = stats_results;
 
 end
 
@@ -724,11 +848,493 @@ end
 %% HELPER FUNCTIONS
 %% =======================================================================
 
+function stats = compute_coherence_stats(pair_tc_by_cond, pair_subs, pair_elec1, pair_elec2, time_vec, op)
+% COMPUTE_COHERENCE_STATS Computes condition-averaged traces, dependence-aware error bars,
+% and statistical significance across conditions over time.
+
+nconds = length(pair_tc_by_cond);
+[npairs, ntimes] = size(pair_tc_by_cond{1});
+
+mean_tc = nan(nconds, ntimes);
+lower_tc = nan(nconds, ntimes);
+upper_tc = nan(nconds, ntimes);
+p_raw = nan(1, ntimes);
+p_corr = nan(1, ntimes);
+sig_mask = false(1, ntimes);
+
+[u_subs, ~, sub_idx_vec] = unique(pair_subs, 'stable');
+n_subs = length(u_subs);
+
+switch char(op.significance_method)
+    %% -------------------------------------------------------------------
+    %% METHOD 1: Subject-Level Aggregation + Within-Subject SEM & RM-ANOVA
+    %% -------------------------------------------------------------------
+    case 'compare_subject_means'
+        subj_tc = nan(n_subs, ntimes, nconds);
+        for s = 1:n_subs
+            s_mask = (sub_idx_vec == s);
+            for c = 1:nconds
+                subj_tc(s, :, c) = mean(pair_tc_by_cond{c}(s_mask, :), 1, 'omitnan');
+            end
+        end
+        
+        for c = 1:nconds
+            mean_tc(c, :) = mean(subj_tc(:, :, c), 1, 'omitnan');
+        end
+        
+        % Cousineau-Morey within-subject SEM (or standard between-subject SEM if nconds == 1)
+        if n_subs > 1
+            if nconds > 1
+                subj_mean_across_conds = mean(subj_tc, 3, 'omitnan');
+                grand_mean_all_conds = mean(subj_mean_across_conds, 1, 'omitnan');
+                morey_factor = sqrt(nconds / (nconds - 1));
+                
+                for c = 1:nconds
+                    norm_s = subj_tc(:, :, c) - subj_mean_across_conds + grand_mean_all_conds;
+                    sd_c = std(norm_s, 0, 1, 'omitnan');
+                    n_val = sum(~isnan(norm_s), 1);
+                    sem_c = morey_factor .* (sd_c ./ sqrt(max(n_val, 1)));
+                    sem_c(n_val <= 1) = 0;
+                    lower_tc(c, :) = mean_tc(c, :) - sem_c;
+                    upper_tc(c, :) = mean_tc(c, :) + sem_c;
+                end
+            else
+                sd_c = std(subj_tc(:, :, 1), 0, 1, 'omitnan');
+                n_val = sum(~isnan(subj_tc(:, :, 1)), 1);
+                sem_c = sd_c ./ sqrt(max(n_val, 1));
+                sem_c(n_val <= 1) = 0;
+                lower_tc(1, :) = mean_tc(1, :) - sem_c;
+                upper_tc(1, :) = mean_tc(1, :) + sem_c;
+            end
+        else
+            lower_tc = mean_tc;
+            upper_tc = mean_tc;
+        end
+        
+        % Pointwise Repeated-Measures ANOVA / Paired t-test across subjects
+        if nconds >= 2 && n_subs >= 2
+            [F_obs, df1, df2] = compute_rm_fstat(subj_tc);
+            valid_f = ~isnan(F_obs) & (df2 > 0);
+            p_raw(valid_f) = 1 - fcdf(F_obs(valid_f), df1, df2(valid_f));
+            
+            if op.fdr_correct
+                p_corr = benjamini_hochberg_fdr(p_raw);
+            else
+                p_corr = p_raw;
+            end
+            sig_mask = p_corr < op.sig_alpha;
+        end
+        
+    %% -------------------------------------------------------------------
+    %% METHOD 2: Linear Mixed-Effects Model (Crossed Sub & Elec Random Effects)
+    %% -------------------------------------------------------------------
+    case 'lme_with_subj_elc_covariates'
+        dt = mean(diff(time_vec));
+        if op.stats_time_step_sec > 0 && dt > 0 && op.stats_time_step_sec > dt
+            step_pts = max(1, round(op.stats_time_step_sec / dt));
+            stat_idx = unique([1:step_pts:ntimes, ntimes]);
+        else
+            stat_idx = 1:ntimes;
+        end
+        n_stat_pts = length(stat_idx);
+        
+        % Pre-build static categorical grouping columns (npairs * nconds rows)
+        cond_cat = categorical(repelem((1:nconds)', npairs, 1));
+        sub_cat = categorical(repmat(pair_subs, nconds, 1));
+        elec1_cat = categorical(repmat(pair_elec1, nconds, 1));
+        elec2_cat = categorical(repmat(pair_elec2, nconds, 1));
+        
+        % Build contrast matrix L for condition marginal means & H for omnibus condition F-test
+        L_cond = zeros(nconds, nconds);
+        L_cond(:, 1) = 1; % Intercept
+        for c = 2:nconds
+            L_cond(c, c) = 1;
+        end
+        if nconds >= 2
+            H_test = zeros(nconds - 1, nconds);
+            for c = 2:nconds
+                H_test(c - 1, c) = 1;
+            end
+        end
+        
+        mean_sub = nan(nconds, n_stat_pts);
+        se_sub = nan(nconds, n_stat_pts);
+        p_sub = nan(1, n_stat_pts);
+        
+        for it = 1:n_stat_pts
+            t_i = stat_idx(it);
+            y_vec = nan(npairs * nconds, 1);
+            for c = 1:nconds
+                row_range = ((c - 1) * npairs + 1):(c * npairs);
+                y_vec(row_range) = pair_tc_by_cond{c}(:, t_i);
+            end
+            
+            valid_rows = ~isnan(y_vec);
+            if sum(valid_rows) < (nconds + 2)
+                continue;
+            end
+            
+            y_v = y_vec(valid_rows);
+            c_v = removecats(cond_cat(valid_rows));
+            s_v = removecats(sub_cat(valid_rows));
+            e1_v = removecats(elec1_cat(valid_rows));
+            e2_v = removecats(elec2_cat(valid_rows));
+            
+            n_c_levels = numel(categories(c_v));
+            if n_c_levels > 1
+                formula_str = 'y ~ cond';
+            else
+                formula_str = 'y ~ 1';
+            end
+            
+            if numel(categories(s_v)) >= 2
+                formula_str = [formula_str, ' + (1|sub)']; %#ok<AGROW>
+            end
+            if numel(categories(e1_v)) >= 2
+                formula_str = [formula_str, ' + (1|elec1)']; %#ok<AGROW>
+            end
+            if numel(categories(e2_v)) >= 2
+                formula_str = [formula_str, ' + (1|elec2)']; %#ok<AGROW>
+            end
+            
+            tbl_t = table(y_v, c_v, s_v, e1_v, e2_v, ...
+                'VariableNames', {'y', 'cond', 'sub', 'elec1', 'elec2'});
+            
+            try
+                lme = fitlme(tbl_t, formula_str, 'FitMethod', 'REML');
+                beta = lme.Coefficients.Estimate;
+                cov_b = lme.CoefficientCovariance;
+                
+                if length(beta) == nconds
+                    mu_t = L_cond * beta;
+                    cov_mu = L_cond * cov_b * L_cond';
+                    se_t = sqrt(max(diag(cov_mu), 0));
+                    
+                    mean_sub(:, it) = mu_t;
+                    se_sub(:, it) = se_t;
+                    
+                    if nconds >= 2
+                        p_sub(it) = coefTest(lme, H_test);
+                    end
+                else
+                    for c = 1:nconds
+                        mean_sub(c, it) = mean(pair_tc_by_cond{c}(:, t_i), 1, 'omitnan');
+                    end
+                end
+            catch
+                for c = 1:nconds
+                    mean_sub(c, it) = mean(pair_tc_by_cond{c}(:, t_i), 1, 'omitnan');
+                end
+            end
+        end
+        
+        if op.fdr_correct && nconds >= 2
+            p_sub_corr = benjamini_hochberg_fdr(p_sub);
+        else
+            p_sub_corr = p_sub;
+        end
+        
+        % Interpolate back to full time_vec if evaluated on a coarser step grid
+        if n_stat_pts < ntimes
+            t_stat_vec = time_vec(stat_idx);
+            for c = 1:nconds
+                valid_m = ~isnan(mean_sub(c, :));
+                if sum(valid_m) >= 2
+                    mean_tc(c, :) = interp1(t_stat_vec(valid_m), mean_sub(c, valid_m), time_vec, 'linear', 'extrap');
+                    lower_tc(c, :) = mean_tc(c, :) - interp1(t_stat_vec(valid_m), se_sub(c, valid_m), time_vec, 'linear', 'extrap');
+                    upper_tc(c, :) = mean_tc(c, :) + interp1(t_stat_vec(valid_m), se_sub(c, valid_m), time_vec, 'linear', 'extrap');
+                end
+            end
+            if nconds >= 2
+                valid_p = ~isnan(p_sub);
+                if sum(valid_p) >= 2
+                    p_raw = interp1(t_stat_vec(valid_p), p_sub(valid_p), time_vec, 'nearest', 'extrap');
+                    p_corr = interp1(t_stat_vec(valid_p), p_sub_corr(valid_p), time_vec, 'nearest', 'extrap');
+                end
+            end
+        else
+            mean_tc = mean_sub;
+            lower_tc = mean_sub - se_sub;
+            upper_tc = mean_sub + se_sub;
+            p_raw = p_sub;
+            p_corr = p_sub_corr;
+        end
+        
+        if nconds >= 2
+            sig_mask = p_corr < op.sig_alpha;
+        end
+        
+    %% -------------------------------------------------------------------
+    %% METHOD 3: Hierarchical Bootstrap CIs + Within-Subject Label-Shuffle Cluster Test
+    %% -------------------------------------------------------------------
+    case {'permute_subj', 'permute_subj_and_elc'}
+        n_boot = op.n_perms;
+        ci_half = op.bootstrap_ci / 2;
+        ci_pcts = [50 - ci_half, 50 + ci_half];
+        
+        % Stack pair data into 3D array [npairs x ntimes x nconds]
+        pair_3d = nan(npairs, ntimes, nconds);
+        for c = 1:nconds
+            pair_3d(:, :, c) = pair_tc_by_cond{c};
+        end
+        
+        % Pre-index subject pair lists and within-subject electrode grids
+        sub_pair_rows = cell(n_subs, 1);
+        sub_e1_list = cell(n_subs, 1);
+        sub_e2_list = cell(n_subs, 1);
+        sub_pair_grid = cell(n_subs, 1);
+        
+        for s = 1:n_subs
+            s_rows = find(sub_idx_vec == s);
+            sub_pair_rows{s} = s_rows;
+            
+            if strcmp(char(op.significance_method), 'permute_subj_and_elc')
+                [u_e1, ~, e1_idx] = unique(pair_elec1(s_rows), 'stable');
+                [u_e2, ~, e2_idx] = unique(pair_elec2(s_rows), 'stable');
+                sub_e1_list{s} = u_e1;
+                sub_e2_list{s} = u_e2;
+                
+                grid_mat = zeros(length(u_e1), length(u_e2));
+                for k = 1:length(s_rows)
+                    grid_mat(e1_idx(k), e2_idx(k)) = s_rows(k);
+                end
+                sub_pair_grid{s} = grid_mat;
+            end
+        end
+        
+        % Observed center traces
+        for c = 1:nconds
+            mean_tc(c, :) = mean(pair_3d(:, :, c), 1, 'omitnan');
+        end
+        
+        % A. Hierarchical Bootstrap for Error Bars
+        boot_traces = nan(n_boot, ntimes, nconds);
+        
+        if strcmp(char(op.significance_method), 'permute_subj')
+            if n_subs >= 2
+                for b = 1:n_boot
+                    drawn_s = randi(n_subs, [n_subs, 1]);
+                    pooled_rows = vertcat(sub_pair_rows{drawn_s});
+                    boot_traces(b, :, :) = mean(pair_3d(pooled_rows, :, :), 1, 'omitnan');
+                end
+            else
+                % Fallback if only 1 subject exists in this region pair
+                for b = 1:n_boot
+                    drawn_p = randi(npairs, [npairs, 1]);
+                    boot_traces(b, :, :) = mean(pair_3d(drawn_p, :, :), 1, 'omitnan');
+                end
+            end
+        else
+            % 'permute_subj_and_elc': Resample subjects, then resample e1 and e2 within each drawn subject
+            for b = 1:n_boot
+                if n_subs >= 2
+                    drawn_s = randi(n_subs, [n_subs, 1]);
+                else
+                    drawn_s = 1;
+                end
+                
+                subj_boot_means = nan(length(drawn_s), ntimes, nconds);
+                for is = 1:length(drawn_s)
+                    s_id = drawn_s(is);
+                    grid_mat = sub_pair_grid{s_id};
+                    [n_e1, n_e2] = size(grid_mat);
+                    
+                    d_e1 = randi(n_e1, [n_e1, 1]);
+                    d_e2 = randi(n_e2, [n_e2, 1]);
+                    sub_grid = grid_mat(d_e1, d_e2);
+                    valid_sub_rows = sub_grid(sub_grid > 0);
+                    
+                    if ~isempty(valid_sub_rows)
+                        subj_boot_means(is, :, :) = mean(pair_3d(valid_sub_rows, :, :), 1, 'omitnan');
+                    end
+                end
+                boot_traces(b, :, :) = mean(subj_boot_means, 1, 'omitnan');
+            end
+        end
+        
+        for c = 1:nconds
+            pct_bounds = prctile(boot_traces(:, :, c), ci_pcts, 1);
+            lower_tc(c, :) = pct_bounds(1, :);
+            upper_tc(c, :) = pct_bounds(2, :);
+        end
+        
+        % B. Within-Subject Condition-Label Permutation + Temporal Cluster Correction
+        if nconds >= 2
+            % Build subject-level or pair-level data for repeated-measures F-statistic
+            if n_subs >= 2
+                obs_data = nan(n_subs, ntimes, nconds);
+                for s = 1:n_subs
+                    obs_data(s, :, :) = mean(pair_3d(sub_pair_rows{s}, :, :), 1, 'omitnan');
+                end
+            else
+                obs_data = pair_3d;
+            end
+            n_units = size(obs_data, 1);
+            
+            if n_units >= 2
+                [F_obs, df1, df2] = compute_rm_fstat(obs_data);
+                df2_med = median(df2(df2 > 0));
+                if isempty(df2_med) || isnan(df2_med)
+                    df2_med = max(1, (n_units - 1) * (nconds - 1));
+                end
+                F_thresh = finv(1 - op.sig_alpha, df1, df2_med);
+                
+                % Identify observed temporal clusters above F_thresh
+                [obs_clusters, obs_masses] = find_temporal_clusters(F_obs, F_thresh);
+                
+                null_F = zeros(n_boot, ntimes);
+                max_null_mass = zeros(n_boot, 1);
+                
+                for b = 1:n_boot
+                    perm_data = obs_data;
+                    for u = 1:n_units
+                        perm_order = randperm(nconds);
+                        perm_data(u, :, :) = obs_data(u, :, perm_order);
+                    end
+                    
+                    [F_perm, ~, ~] = compute_rm_fstat(perm_data);
+                    null_F(b, :) = F_perm;
+                    [~, perm_masses] = find_temporal_clusters(F_perm, F_thresh);
+                    if ~isempty(perm_masses)
+                        max_null_mass(b) = max(perm_masses);
+                    end
+                end
+                
+                % Pointwise permutation p-values
+                p_raw = (sum(null_F >= F_obs, 1) + 1) ./ (n_boot + 1);
+                
+                % Cluster-mass corrected p-values
+                p_corr = ones(1, ntimes);
+                for k = 1:length(obs_clusters)
+                    c_idx = obs_clusters{k};
+                    c_pval = (sum(max_null_mass >= obs_masses(k)) + 1) / (n_boot + 1);
+                    p_corr(c_idx) = min(p_corr(c_idx), c_pval);
+                end
+                
+                sig_mask = p_corr < op.sig_alpha;
+            end
+        end
+end
+
+stats.mean_tc = mean_tc;
+stats.lower_tc = lower_tc;
+stats.upper_tc = upper_tc;
+stats.p_raw = p_raw;
+stats.p_corr = p_corr;
+stats.sig_mask = sig_mask;
+
+end
+
+
+function [F_vec, df1, df2_vec] = compute_rm_fstat(data_3d)
+% Vectorized 1-way repeated-measures ANOVA F-statistic across [n_units x ntimes x nconds]
+[n_units, ntimes, nconds] = size(data_3d);
+df1 = nconds - 1;
+F_vec = nan(1, ntimes);
+df2_vec = nan(1, ntimes);
+
+% Mask units with valid (non-NaN) values across all conditions at each timepoint
+valid_unit_mask = all(~isnan(data_3d), 3); % [n_units x ntimes]
+n_valid = sum(valid_unit_mask, 1);
+
+% Zero out invalid units for clean vectorized summation
+clean_data = data_3d;
+for c = 1:nconds
+    slice = clean_data(:, :, c);
+    slice(~valid_unit_mask) = 0;
+    clean_data(:, :, c) = slice;
+end
+
+ok_t = n_valid >= 2;
+if ~any(ok_t)
+    return;
+end
+
+n_ok = n_valid(ok_t);
+d_ok = clean_data(:, ok_t, :);
+m_ok = valid_unit_mask(:, ok_t);
+
+grand_sum = sum(sum(d_ok, 3), 1);
+grand_mean = grand_sum ./ (n_ok .* nconds);
+
+cond_means = permute(sum(d_ok, 1), [3, 2, 1]) ./ n_ok; % [nconds x n_ok_t]
+ss_cond = n_ok .* sum((cond_means - grand_mean).^2, 1);
+
+unit_means = sum(d_ok, 3) ./ nconds; % [n_units x n_ok_t]
+unit_diff_sq = (unit_means - grand_mean).^2;
+unit_diff_sq(~m_ok) = 0;
+ss_subj = nconds .* sum(unit_diff_sq, 1);
+
+tot_diff_sq = (d_ok - reshape(grand_mean, 1, [], 1)).^2;
+for c = 1:nconds
+    slice = tot_diff_sq(:, :, c);
+    slice(~m_ok) = 0;
+    tot_diff_sq(:, :, c) = slice;
+end
+ss_total = sum(sum(tot_diff_sq, 3), 1);
+
+ss_err = max(ss_total - ss_cond - ss_subj, 0);
+df2_ok = (n_ok - 1) .* df1;
+
+ms_cond = ss_cond ./ df1;
+ms_err = ss_err ./ df2_ok;
+ms_err(ms_err == 0) = eps;
+
+F_vec(ok_t) = ms_cond ./ ms_err;
+df2_vec(ok_t) = df2_ok;
+end
+
+
+function [clusters, masses] = find_temporal_clusters(stat_vec, thresh)
+% Finds contiguous suprathreshold clusters and computes cluster mass (sum of statistic)
+supra = (stat_vec > thresh) & ~isnan(stat_vec);
+d = diff([0, supra, 0]);
+starts = find(d == 1);
+ends = find(d == -1) - 1;
+
+n_clust = length(starts);
+clusters = cell(n_clust, 1);
+masses = zeros(n_clust, 1);
+for k = 1:n_clust
+    idx = starts(k):ends(k);
+    clusters{k} = idx;
+    masses(k) = sum(stat_vec(idx));
+end
+end
+
+
+function p_adj = benjamini_hochberg_fdr(p_vals)
+% Benjamini-Hochberg false discovery rate (FDR) adjusted p-values
+p_adj = nan(size(p_vals));
+valid = ~isnan(p_vals);
+p_v = p_vals(valid);
+m = length(p_v);
+if m == 0
+    return;
+end
+
+[p_sorted, sort_idx] = sort(p_v(:));
+ranks = (1:m)';
+q_sorted = p_sorted .* (m ./ ranks);
+
+% Enforce monotonicity from largest to smallest p-value
+for i = (m - 1):-1:1
+    q_sorted(i) = min(q_sorted(i), q_sorted(i + 1));
+end
+q_sorted = min(q_sorted, 1);
+
+q_unsorted = nan(m, 1);
+q_unsorted(sort_idx) = q_sorted;
+p_adj(valid) = q_unsorted;
+end
+
+
 function val = unwrap_val(val)
 while iscell(val) && numel(val) == 1
     val = val{1};
 end
 end
+
 
 function ticks = auto_ticks(vec)
 vec_range = max(vec) - min(vec);
