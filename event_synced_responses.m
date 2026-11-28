@@ -13,7 +13,8 @@ function [resp_out, events_out] = event_synced_responses(resp_in, D, events_in, 
 %                .time{1}  - 1D vector of global time coordinates (GTC, in seconds)
 %                .label    - cell array of channel labels
 %                .fsample  - sampling rate in Hz (optional)
-%   events_in  - Table containing 1 row per event (must contain 'type' and timestamp column).
+%   events_in  - Table containing 1 row per event (must contain 'type' and timestamp column),
+%                OR path (char/string) to a .tsv or .xlsx file.
 %   cfg        - Configuration struct with fields:
 %                .event_types               - cell array of strings (matches events_in.type)
 %                .sync_window_sec           - [pre_sec, post_sec] window around event (default [1 1])
@@ -27,15 +28,14 @@ function [resp_out, events_out] = event_synced_responses(resp_in, D, events_in, 
 %
 % Outputs:
 %   resp_out   - Input table with a new cell column containing a (nevents x ntimepoints)
-%                matrix per electrode.
-%   events_out - Filtered events table matching cfg.event_types.
+%                matrix per electrode (or 0 x ntimepoints if no events/file found).
+%   events_out - Filtered events table matching cfg.event_types (or empty table).
 
 %% 1. Configuration & Default Options
 if nargin < 4 || isempty(cfg)
     cfg = struct();
 end
 
-% Baselining options & defaults
 if ~isfield(cfg, 'do_baselining') || isempty(cfg.do_baselining)
     cfg.do_baselining = true;
 end
@@ -52,7 +52,62 @@ if ~isfield(cfg, 'event_types')
     cfg.event_types = {};
 end
 
-% Validate baselining inputs when baselining is enabled
+%% 2. Extract Sampling Rate and Calculate Timepoint Window Size
+if isfield(D, 'fsample') && ~isempty(D.fsample)
+    fs = D.fsample;
+elseif isfield(D, 'time')
+    if iscell(D.time)
+        fs = 1 / mean(diff(D.time{1}));
+    else
+        fs = 1 / mean(diff(D.time));
+    end
+else
+    error('event_synced_responses:MissingFsample', 'Sampling rate (fsample) could not be determined from D.');
+end
+
+n_pre  = round(cfg.sync_window_sec(1) * fs);
+n_post = round(cfg.sync_window_sec(2) * fs);
+ntimepoints = n_pre + n_post + 1;
+nelcs = height(resp_in);
+
+%% 3. Load and Validate events_in (Supports Table or .tsv / .xlsx Path)
+events_tbl = table();
+
+if ischar(events_in) || isstring(events_in)
+    filepath = char(events_in);
+    if exist(filepath, 'file') == 2
+        [~, ~, ext] = fileparts(filepath);
+        switch lower(ext)
+            case '.tsv'
+                opts = detectImportOptions(filepath, 'FileType', 'text', 'Delimiter', '\t');
+                events_tbl = readtable(filepath, opts);
+            case {'.xlsx', '.xls'}
+                events_tbl = readtable(filepath);
+            otherwise
+                error('event_synced_responses:UnsupportedFileType', ...
+                    'Unsupported file extension "%s". Expected .tsv or .xlsx.', ext);
+        end
+    else
+        warning('event_synced_responses:FileNotFound', ...
+            'Events file not found: "%s". Proceeding with empty events table.', filepath);
+    end
+elseif istable(events_in)
+    events_tbl = events_in;
+elseif ~isempty(events_in)
+    error('event_synced_responses:InvalidEventsInput', ...
+        'events_in must be a table or a valid file path (.tsv/.xlsx).');
+end
+
+%% 4. Early Exit if Events Table is Empty
+if isempty(events_tbl) || height(events_tbl) == 0
+    resp_col = repmat({nan(0, ntimepoints)}, nelcs, 1);
+    resp_out = resp_in;
+    resp_out.(cfg.resptab_out_varname) = resp_col;
+    events_out = events_tbl;
+    return;
+end
+
+%% 5. Validate Baselining Inputs (Only when events exist and baselining is enabled)
 if cfg.do_baselining
     if ~isfield(cfg, 'trials') || isempty(cfg.trials) || ~istable(cfg.trials)
         error('event_synced_responses:InvalidTrialsTable', ...
@@ -86,52 +141,35 @@ if cfg.do_baselining
     end
 end
 
-%% 2. Extract Sampling Rate and Calculate Timepoint Window Size
-if isfield(D, 'fsample') && ~isempty(D.fsample)
-    fs = D.fsample;
-elseif isfield(D, 'time')
-    if iscell(D.time)
-        fs = 1 / mean(diff(D.time{1}));
-    else
-        fs = 1 / mean(diff(D.time));
-    end
-else
-    error('event_synced_responses:MissingFsample', 'Sampling rate (fsample) could not be determined from D.');
-end
-
-n_pre  = round(cfg.sync_window_sec(1) * fs);
-n_post = round(cfg.sync_window_sec(2) * fs);
-ntimepoints = n_pre + n_post + 1;
-
-%% 3. Filter Events Table (events_out)
-if ~ismember('type', events_in.Properties.VariableNames)
+%% 6. Filter Events Table (events_out)
+if ~ismember('type', events_tbl.Properties.VariableNames)
     error('event_synced_responses:MissingTypeColumn', 'events_in table must contain a ''type'' column.');
 end
 
-% Identify event timestamp column in events_in
-if isfield(cfg, 'event_time_col') && ismember(cfg.event_time_col, events_in.Properties.VariableNames)
+% Identify event timestamp column in events_tbl
+if isfield(cfg, 'event_time_col') && ismember(cfg.event_time_col, events_tbl.Properties.VariableNames)
     event_time_col = cfg.event_time_col;
 else
     candidate_cols = {'starts', 'onset', 'time', 't_onset', 't_start', 'start'};
-    matched_idx = find(ismember(candidate_cols, events_in.Properties.VariableNames), 1);
+    matched_idx = find(ismember(candidate_cols, events_tbl.Properties.VariableNames), 1);
     if isempty(matched_idx)
         error('event_synced_responses:MissingTimestampColumn', 'Could not find event timestamp column in events_in.');
     end
     event_time_col = candidate_cols{matched_idx};
 end
 
-events_type_str = string(events_in.type);
+events_type_str = string(events_tbl.type);
 if ~isempty(cfg.event_types)
     target_types_str = string(cfg.event_types);
     valid_event_mask = ismember(events_type_str, target_types_str);
-    events_out = events_in(valid_event_mask, :);
+    events_out = events_tbl(valid_event_mask, :);
 else
-    events_out = events_in;
+    events_out = events_tbl;
 end
 
 nevents = height(events_out);
 
-%% 4. Unbox FieldTrip Data Matrix and Global Time Vector
+%% 7. Unbox FieldTrip Data Matrix and Global Time Vector
 if iscell(D.trial)
     data_mat = D.trial{1};
 else
@@ -144,11 +182,10 @@ else
     time_vec = D.time;
 end
 
-nelcs = height(resp_in);
 d_labels = string(D.label);
 resp_col = cell(nelcs, 1);
 
-%% 5. Match Each Event to the Most Recent Preceding Trial Baseline
+%% 8. Match Each Event to the Most Recent Preceding Trial Baseline
 matched_trial_per_event = nan(nevents, 1);
 if cfg.do_baselining && nevents > 0
     ntrials_beh = height(cfg.trials);
@@ -178,7 +215,7 @@ else
     end
 end
 
-%% 6. Extract and Normalize Event-Synced Response Matrices (nevents x ntimepoints)
+%% 9. Extract and Normalize Event-Synced Response Matrices (nevents x ntimepoints)
 if nevents == 0
     warning('event_synced_responses:NoMatchingEvents', ...
         'No events matched specified cfg.event_types. Returning empty matrices of size (0 x %d).', ntimepoints);
@@ -257,7 +294,7 @@ else
     end
 end
 
-%% 7. Assign Column to Output Table
+%% 10. Assign Column to Output Table
 resp_out = resp_in;
 out_varname = cfg.resptab_out_varname;
 resp_out.(out_varname) = resp_col;
