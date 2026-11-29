@@ -111,22 +111,22 @@ switch proj_str
 % % % % %         PATH_FIGURES = [PATH_ART_PROTOCOL filesep 'figures']; 
 % % % % %         
 % % % % %         if any(strcmp(op.art_crit,{'E','F'})) % for artifact criteria G, we may not be saving this params file
-% % % % %             artparam = bml_annot_read_tsv([PATH_ARTIFACT, filesep, 'artifact_', op.art_crit, '_params.tsv']); 
+% % % % %             artparam = readtable([PATH_ARTIFACT, filesep, 'artifact_', op.art_crit, '_params.tsv'],'FileType','text','delimiter','tab'); 
 % % % % %         end
 
 
 
 
-        session= bml_annot_read_tsv([PATH_ANNOT filesep 'sub-' op.sub '_sessions.tsv']);
+        session= readtable([PATH_ANNOT filesep 'sub-' op.sub '_sessions.tsv'],'FileType','text','delimiter','tab');
         
         % merge electrode info into one table
-        channels = bml_annot_read_tsv([PATH_ANNOT filesep 'sub-' op.sub '_ses-' SESSION '_channels.tsv']); %%%% for connector info
+        channels = readtable([PATH_ANNOT filesep 'sub-' op.sub '_ses-' SESSION '_channels.tsv'],'FileType','text','delimiter','tab'); %%%% for connector info
             channels.name = strrep(channels.name,'_Ll','_Lm'); % change name to match naming convention in electrodes table
         
         electrodes_table_filename = [PATH_ANNOT filesep 'sub-' op.sub '_electrodes.tsv'];
 
         if exist(electrodes_table_filename, 'file')
-            electrodes = bml_annot_read_tsv(electrodes_table_filename);
+            electrodes = readtable(electrodes_table_filename,'FileType','text','delimiter','tab');
             [~, ch_ind] = intersect(channels.name, electrodes.name,'stable');
             electrodes = join(electrodes,channels(ch_ind,{'name','connector'}) ,'keys','name'); %%% add connector info
         else 
@@ -136,7 +136,13 @@ switch proj_str
         %% define trial epochs for rreeferencing
         % for dbs-seq/smsl, we will use experimenter keypress for trial start/end times
         %%%%% this means no trial overlap, but generally a large time buffer before cue onset and after speech offset
-        epoch = bml_annot_read_tsv([PATH_ANNOT filesep 'sub-' op.sub '_ses-' SESSION '_task-' TASK '_annot-trials.tsv']);
+        epoch = readtable([PATH_ANNOT filesep 'sub-' op.sub '_ses-' SESSION '_task-' TASK '_annot-trials.tsv'],'FileType','text','delimiter','tab');
+            if ismember('onset', epoch.Properties.VariableNames) % Rename 'onset' to 'starts' if it exists in epoch
+                epoch = renamevars(epoch, 'onset', 'starts');
+            end
+            if ~ismember('ends', epoch.Properties.VariableNames)
+                epoch.ends = epoch.starts + epoch.duration;
+            end
 
         % subject DM1047 (and maybe others) had NaN-duration trials in ../annot/...._annot-trials.tsv
         %%% ... we can reconstruct where to cut boundaries for this trial from 

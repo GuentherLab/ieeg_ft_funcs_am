@@ -70,7 +70,7 @@ if isfield(cfg, 'keep_amp')
 else
     keep_amp = true;
 end
-keep_power = field_default('cfg','keep_power','yes'); 
+keep_power = field_default(cfg,'keep_power','yes'); 
 
 if isfield(cfg, 'width')
     width = cfg.width;
@@ -91,11 +91,11 @@ else
   error('length of width should be 1 or equal to length of fq');
 end
 downsample_freq = 2.*max_fq/max_fq_width; %default downsample freq
-downsample_freq = field_default('cfg','downsample_freq',downsample_freq);
+downsample_freq = field_default(cfg,'downsample_freq',downsample_freq);
 downsample_factor = round(D.fsample/downsample_freq);
 downsample_freq = D.fsample/downsample_factor;
 
-ds = field_default('cfg','downsample','no'); 
+ds = field_default(cfg,'downsample','no'); 
 if ismember(ds,{'average'}) && keep_phase
   error('cannot keep phases and downsample with the average method');
 end
@@ -182,9 +182,9 @@ function Fs = bml_getFs(cfg, raw)
         cfg=[];
     end
     
-    timetol = field_default('cfg','timetol',1e-9);
-    reltimetol = field_default('cfg','reltimetol',1e-4);
-    freqsignif = field_default('cfg','freqsignif',4);
+    timetol = field_default(cfg,'timetol',1e-9);
+    reltimetol = field_default(cfg,'reltimetol',1e-4);
+    freqsignif = field_default(cfg,'freqsignif',4);
     
     %checking within trial consistency
     timetol_offenders = [];

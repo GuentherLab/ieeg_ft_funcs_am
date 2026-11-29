@@ -35,7 +35,7 @@ ntrials = numel(D.trial);
 %% Artifact rejection - ECoG channels 
 
 artparam = op.artparam;
-electrodes = field_default('op','electrodes',table); 
+electrodes = field_default(op,'electrodes',table); 
 
 % iterating over bands and electrode types
 thresh_artifact_table = table();
