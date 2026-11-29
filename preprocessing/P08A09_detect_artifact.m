@@ -256,10 +256,12 @@ for idx = 1:height(artparam)
   if ~isempty(connector_artifact_3)
     %for each period a connector is faulty, create table with all channels
     %corresponding to that connctor
+    ee = renamevars(electrodes,'onset','starts'); 
+    ee.ends = ee.starts+ee.duration;
     cfg=[];
     cfg.groupby_x='conn_label'; %grouping variable in electrode table
     cfg.groupby_y='label'; %corresponding grouping variable in connector_artifact_3
-    artifact_4=bml_annot_intersect(cfg,electrodes,connector_artifact_3);
+    artifact_4=bml_annot_intersect(cfg,ee,connector_artifact_3);
 
     if ~isempty(artifact_4)
       %combining with previously detected artifacts
