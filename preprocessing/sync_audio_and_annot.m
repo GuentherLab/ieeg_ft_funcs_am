@@ -1,7 +1,8 @@
 function [sync_out, op_out] = sync_audio_and_annot(sync_in, op)
 % SYNC_AUDIO_AND_ANNOT Align moving audio/video recordings to a master audio
-% clock, update annotation tables with master-synced timestamps, and export
-% buffered event-wise audio clips.
+% clock in Global Time Coordinates (GTC, seconds since midnight), update
+% annotation tables with GTC timestamps, and export buffered event-wise
+% audio clips.
 %
 % USAGE:
 %   [sync_out, op_out] = sync_audio_and_annot(sync_in, op)
@@ -15,7 +16,7 @@ function [sync_out, op_out] = sync_audio_and_annot(sync_in, op)
 % =========================================================================
 % OPTIONS STRUCT (op) PARAMETERS AND DEFAULTS
 % =========================================================================
-%   --- Grouping & File Filtering ---
+%   --- Grouping, Filtering & Landmarks ---
 %   op.grouping_columns         : (default: 'step') Column name (char/string)
 %                                 or cell array of column names (e.g.,
 %                                 {'step','task'} or {'task','run'}) defining
@@ -33,6 +34,21 @@ function [sync_out, op_out] = sync_audio_and_annot(sync_in, op)
 %                                 to exclude (supports single or multi-value
 %                                 cells like {'step',{'Z001','C001'}}; takes
 %                                 precedence over include_criteria).
+%   op.landmarks_required       : (default: false) Logical/numeric flag. If
+%                                 true, only sync moving/master pairs where
+%                                 both rows have valid t1 and t2 landmarks
+%                                 (overrides include_criteria if they conflict).
+%
+%   --- Master Datafile & Global Time Coordinates (GTC) ---
+%   op.master_data_suffix       : (default: 'CED_init') Suffix replacing the
+%                                 master audio filename's final '_<suffix>'
+%                                 to locate the master .mat metadata file.
+%   op.master_data_varname      : (default: 'preprocCED') Variable name inside
+%                                 the master .mat file holding timing info.
+%   op.master_data_fieldname    : (default: 'fileStartTime_dt') Field name on
+%                                 master_data_varname containing the master
+%                                 recording start timestamp (converted to
+%                                 GTC seconds since midnight).
 %
 %   --- Paths & Output Naming ---
 %   op.sync_table_savename      : (default: '') Output path (.xlsx) for the
@@ -50,8 +66,7 @@ function [sync_out, op_out] = sync_audio_and_annot(sync_in, op)
 %                                 annotation filenames (with optional '_' or
 %                                 '-' prefix before the suffix).
 %   op.eventwise_audvid_dir     : (default: '') Top-level directory for chopped
-%                                 event-wise audio clips (also accepts alias
-%                                 op.event_wise_audvid_dir). If empty, audio
+%                                 event-wise audio clips. If empty, audio
 %                                 chopping is skipped.
 %   op.event_audvid_buffer_sec  : (default: [1 1]) 2-element vector [pre post]
 %                                 in seconds specifying buffer around each
@@ -107,11 +122,12 @@ function [sync_out, op_out] = sync_audio_and_annot(sync_in, op)
 %                                 sync_in was passed as a table variable).
 %
 % OUTPUTS:
-%   sync_out : Updated sync table with 'starts', 'ends', 'duration' (in sec in
-%              master time, inserted immediately after the last grouping
-%              column for synced files and their masters) plus 'warpfactor',
-%              'offset', and QC metric columns ('sync_status', 'r_median',
-%              'clock_drift_ppm', 'landmark_err_t1_ms', 'landmark_err_t2_ms').
+%   sync_out : Updated sync table with 'starts', 'ends', 'duration' (in GTC
+%              seconds since midnight, inserted immediately after the last
+%              grouping column for synced files and their masters) plus
+%              'warpfactor', 'offset', and QC metric columns ('sync_status',
+%              'r_median', 'clock_drift_ppm', 'landmark_err_t1_ms',
+%              'landmark_err_t2_ms').
 %   op_out   : Options struct populated with all defaults used.
 
 %% 1. Parse Options & Load Sync Table
@@ -137,19 +153,20 @@ else
     t2_col = nan(n_rows, 1);
 end
 
-% Tracking structs for end-of-run summary
+% Tracking structs for end-of-run summary & master overlap validation
 aligned_log = struct('group', {}, 'moving_file', {}, 'master_file', {}, ...
-    'method', {}, 'warpfactor', {}, 'offset', {}, 'r_median', {}, ...
-    'clock_drift_ppm', {}, 'err_t1_ms', {}, 'err_t2_ms', {}, ...
+    'method', {}, 'warpfactor', {}, 'offset', {}, 'master_gtc_start', {}, ...
+    'r_median', {}, 'clock_drift_ppm', {}, 'err_t1_ms', {}, 'err_t2_ms', {}, ...
     'qc_passed', {}, 'annot_files', {}, 'n_clips', {});
 skipped_log = struct('group', {}, 'file', {}, 'reason', {});
+master_intervals = struct('group', {}, 'file', {}, 'starts', {}, 'ends', {});
 
 %% 2. Group Rows & Process Each Recording Block
 [group_ids, group_labels] = resolve_group_keys(sync_tbl, op_out.grouping_columns);
 n_groups = numel(group_labels);
 
 fprintf('\n====================================================================\n');
-fprintf('Starting audio & annotation sync across %d group(s)...\n', n_groups);
+fprintf('Starting GTC audio & annotation sync across %d group(s)...\n', n_groups);
 fprintf('====================================================================\n');
 
 for g = 1:n_groups
@@ -177,7 +194,7 @@ for g = 1:n_groups
     master_idx = g_rows(is_master);
     moving_indices = g_rows(~is_master);
 
-    % Set master clock parameters (starts/ends/duration filled only if >=1 moving file syncs)
+    % Set master relative clock parameters (GTC starts/ends/duration filled if >=1 moving file syncs)
     sync_out.warpfactor(master_idx)  = 1;
     sync_out.offset(master_idx)      = 0;
     sync_out.sync_status{master_idx} = 'master';
@@ -201,11 +218,12 @@ for g = 1:n_groups
         continue;
     end
 
-    % Lazy-load conditioned master audio only if at least one moving row passes filters
+    % Lazy-load conditioned master audio & GTC start time only when needed
     master_audio_loaded = false;
     group_has_synced_moving = false;
     y_mas = [];
     mas_dur = NaN;
+    mas_gtc_start = NaN;
 
     for m_idx = moving_indices(:)'
         mov_disp = get_display_filename(sync_tbl, m_idx);
@@ -220,6 +238,19 @@ for g = 1:n_groups
             continue;
         end
 
+        % Check whether both master and moving rows have finite ordered t1 & t2
+        tm1 = t1_col(master_idx); tm2 = t2_col(master_idx);
+        tv1 = t1_col(m_idx);      tv2 = t2_col(m_idx);
+        has_pair_landmarks = all(isfinite([tm1, tm2, tv1, tv2])) && (tm2 > tm1) && (tv2 > tv1);
+
+        % Enforce op.landmarks_required (overrides include_criteria if conflicting)
+        if is_true_flag(op_out.landmarks_required) && ~has_pair_landmarks
+            sync_out.sync_status{m_idx} = 'skipped_missing_landmarks';
+            skipped_log(end+1) = struct('group', g_label, 'file', mov_disp, ...
+                'reason', 'Missing t1/t2 landmarks (op.landmarks_required == true)'); %#ok<AGROW>
+            continue;
+        end
+
         % Resolve moving audio file (including video -> .wav lookup + duration check)
         [mov_audio_path, orig_media_path, resolve_ok, resolve_reason] = ...
             resolve_moving_audio_path(sync_tbl, m_idx, sync_source_dir);
@@ -230,31 +261,37 @@ for g = 1:n_groups
             continue;
         end
 
-        % Load master audio on first valid moving pair in this group
+        % Load master audio & resolve master GTC start time on first valid moving pair
         if ~master_audio_loaded
             fprintf('\n[%s] Loading master audio: %s\n', g_label, master_disp);
             [y_mas, mas_dur] = load_and_condition_audio(master_path, op_out);
+            [mas_gtc_start, master_mat_path] = resolve_master_gtc_start(master_path, op_out);
+            fprintf('[%s] Master GTC start: %.3f s (%s) from %s\n', ...
+                g_label, mas_gtc_start, format_sec_since_midnight(mas_gtc_start), master_mat_path);
             master_audio_loaded = true;
         end
 
         fprintf('[%s] Aligning moving audio: %s -> %s\n', g_label, mov_disp, master_disp);
         [y_mov, mov_dur] = load_and_condition_audio(mov_audio_path, op_out);
 
-        % Check for valid manual landmarks on both master and moving rows
+        % Build landmarks struct and verify bounds against audio durations
         landmarks = struct('valid', false, 't_mas_1', NaN, 't_mas_2', NaN, ...
             't_mov_1', NaN, 't_mov_2', NaN, 'w_manual', NaN, 'off_manual', NaN);
-        if has_t_cols
-            tm1 = t1_col(master_idx); tm2 = t2_col(master_idx);
-            tv1 = t1_col(m_idx);      tv2 = t2_col(m_idx);
-            if all(isfinite([tm1, tm2, tv1, tv2])) && (tm2 > tm1) && (tv2 > tv1)
-                if tm1 >= 0 && tm2 <= (mas_dur + 0.5) && tv1 >= 0 && tv2 <= (mov_dur + 0.5)
-                    landmarks.valid      = true;
-                    landmarks.t_mas_1    = tm1;
-                    landmarks.t_mas_2    = tm2;
-                    landmarks.t_mov_1    = tv1;
-                    landmarks.t_mov_2    = tv2;
-                    landmarks.w_manual   = (tm2 - tm1) / (tv2 - tv1);
-                    landmarks.off_manual = tm1 - landmarks.w_manual * tv1;
+        if has_pair_landmarks
+            if tm1 >= 0 && tm2 <= (mas_dur + 0.5) && tv1 >= 0 && tv2 <= (mov_dur + 0.5)
+                landmarks.valid      = true;
+                landmarks.t_mas_1    = tm1;
+                landmarks.t_mas_2    = tm2;
+                landmarks.t_mov_1    = tv1;
+                landmarks.t_mov_2    = tv2;
+                landmarks.w_manual   = (tm2 - tm1) / (tv2 - tv1);
+                landmarks.off_manual = tm1 - landmarks.w_manual * tv1;
+            else
+                if is_true_flag(op_out.landmarks_required)
+                    sync_out.sync_status{m_idx} = 'skipped_invalid_landmarks';
+                    skipped_log(end+1) = struct('group', g_label, 'file', mov_disp, ...
+                        'reason', 'Landmarks out of audio duration bounds (landmarks_required == true)'); %#ok<AGROW>
+                    continue;
                 else
                     warning('sync_audio_and_annot:LandmarkOutOfBounds', ...
                         'Landmarks for %s exceed file durations; running unseeded.', mov_disp);
@@ -262,7 +299,7 @@ for g = 1:n_groups
             end
         end
 
-        % Run two-stage audio alignment
+        % Run two-stage audio alignment (in master-file-relative time)
         res = align_audio_pair(y_mas, y_mov, op_out, landmarks);
 
         % Save/display diagnostic QC figure
@@ -339,25 +376,25 @@ for g = 1:n_groups
             sync_out.offset(m_idx)          = final_off;
             sync_out.clock_drift_ppm(m_idx) = final_drift_ppm;
 
-            % Master-time bounds for this synced moving recording (sec)
-            mov_start_mas = final_off;
-            mov_end_mas   = final_w * mov_dur + final_off;
-            sync_out.starts(m_idx)   = mov_start_mas;
-            sync_out.ends(m_idx)     = mov_end_mas;
-            sync_out.duration(m_idx) = mov_end_mas - mov_start_mas;
+            % GTC bounds for this synced moving recording (seconds since midnight)
+            mov_start_gtc = mas_gtc_start + final_off;
+            mov_end_gtc   = mas_gtc_start + (final_w * mov_dur + final_off);
+            sync_out.starts(m_idx)   = mov_start_gtc;
+            sync_out.ends(m_idx)     = mov_end_gtc;
+            sync_out.duration(m_idx) = mov_end_gtc - mov_start_gtc;
 
             % Display QC metrics in console
-            fprintf('  -> SUCCESS (%s): warpfactor=%.8f, offset=%.4f s | r_median=%.3f, drift=%+.1f ppm', ...
-                align_method, final_w, final_off, res.r_median, final_drift_ppm);
+            fprintf('  -> SUCCESS (%s): warpfactor=%.8f, offset=%.4f s | GTC=[%.3f, %.3f] s | r_median=%.3f, drift=%+.1f ppm', ...
+                align_method, final_w, final_off, mov_start_gtc, mov_end_gtc, res.r_median, final_drift_ppm);
             if landmarks.valid
                 fprintf(', dt1=%+.1f ms, dt2=%+.1f ms\n', res.landmark_err_t1_ms, res.landmark_err_t2_ms);
             else
                 fprintf(' (no manual landmarks)\n');
             end
 
-            % Process associated annotation files & chop event-wise audio
+            % Process associated annotation files (in GTC) & chop event-wise audio
             [synced_annots, total_clips] = process_annotation_files( ...
-                mov_audio_path, orig_media_path, final_w, final_off, op_out);
+                mov_audio_path, orig_media_path, final_w, final_off, mas_gtc_start, op_out);
 
             aligned_log(end+1) = struct( ...
                 'group', g_label, ...
@@ -366,6 +403,7 @@ for g = 1:n_groups
                 'method', align_method, ...
                 'warpfactor', final_w, ...
                 'offset', final_off, ...
+                'master_gtc_start', mas_gtc_start, ...
                 'r_median', res.r_median, ...
                 'clock_drift_ppm', final_drift_ppm, ...
                 'err_t1_ms', res.landmark_err_t1_ms, ...
@@ -387,22 +425,33 @@ for g = 1:n_groups
         end
     end
 
-    % Populate master file starts, ends, duration ONLY if >=1 moving file in this group synced
+    % Populate master file GTC starts, ends, duration ONLY if >=1 moving file in this group synced
     if group_has_synced_moving && master_audio_loaded
-        sync_out.starts(master_idx)   = 0;
-        sync_out.ends(master_idx)     = mas_dur;
+        mas_end_gtc = mas_gtc_start + mas_dur;
+        sync_out.starts(master_idx)   = mas_gtc_start;
+        sync_out.ends(master_idx)     = mas_end_gtc;
         sync_out.duration(master_idx) = mas_dur;
+
+        master_intervals(end+1) = struct( ...
+            'group', g_label, ...
+            'file', master_disp, ...
+            'starts', mas_gtc_start, ...
+            'ends', mas_end_gtc); %#ok<AGROW>
     end
 end
 
-%% 3. Save Updated Sync Table (Always .xlsx) & Print End-of-Run Summary
+%% 3. Validate Non-Overlapping Master Times & Detect Same-Suffix Overlaps
+validate_no_master_overlaps(master_intervals);
+same_suffix_overlaps = find_same_suffix_overlaps(sync_out);
+
+%% 4. Save Updated Sync Table (Always .xlsx) & Print End-of-Run Summary
 save_dir = fileparts(op_out.sync_table_savename);
 if ~isempty(save_dir) && ~isfolder(save_dir)
     mkdir(save_dir);
 end
 writetable(sync_out, op_out.sync_table_savename);
 
-print_sync_summary(aligned_log, skipped_log, op_out);
+print_sync_summary(aligned_log, skipped_log, same_suffix_overlaps, op_out);
 
 end
 
@@ -419,7 +468,6 @@ timing_names = {'starts', 'ends', 'duration'};
 extra_names  = {'warpfactor', 'offset', 'sync_status', 'r_median', ...
                 'clock_drift_ppm', 'landmark_err_t1_ms', 'landmark_err_t2_ms'};
 
-% Strip any pre-existing copies of output columns so re-runs stay clean
 drop_existing = intersect(sync_tbl.Properties.VariableNames, [timing_names, extra_names], 'stable');
 base_tbl = sync_tbl;
 if ~isempty(drop_existing)
@@ -454,11 +502,6 @@ end
 function op = parse_and_validate_options(op, sync_tbl, sync_source_dir, sync_source_file)
 % Set default values for all options and validate filter / path arguments.
 
-% Support alias op.event_wise_audvid_dir -> op.eventwise_audvid_dir
-if isfield(op, 'event_wise_audvid_dir') && (~isfield(op, 'eventwise_audvid_dir') || isempty(op.eventwise_audvid_dir))
-    op.eventwise_audvid_dir = op.event_wise_audvid_dir;
-end
-
 % Default grouping_columns: 'step' if present, else {'task','run'} if present
 if ~isfield(op, 'grouping_columns') || isempty(op.grouping_columns)
     if ismember('step', sync_tbl.Properties.VariableNames)
@@ -489,6 +532,31 @@ end
 if ~isempty(op.include_criteria) && ~isempty(op.exclude_criteria) && isequal(op.include_criteria, op.exclude_criteria)
     error('sync_audio_and_annot:IdenticalCriteria', ...
         'op.include_criteria and op.exclude_criteria are non-empty and identical.');
+end
+
+if ~isfield(op, 'landmarks_required') || isempty(op.landmarks_required)
+    op.landmarks_required = false;
+else
+    op.landmarks_required = is_true_flag(op.landmarks_required);
+end
+
+% Master datafile & GTC options
+if ~isfield(op, 'master_data_suffix') || isempty(op.master_data_suffix)
+    op.master_data_suffix = 'CED_init';
+else
+    op.master_data_suffix = char(op.master_data_suffix);
+end
+
+if ~isfield(op, 'master_data_varname') || isempty(op.master_data_varname)
+    op.master_data_varname = 'preprocCED';
+else
+    op.master_data_varname = char(op.master_data_varname);
+end
+
+if ~isfield(op, 'master_data_fieldname') || isempty(op.master_data_fieldname)
+    op.master_data_fieldname = 'fileStartTime_dt';
+else
+    op.master_data_fieldname = char(op.master_data_fieldname);
 end
 
 % Paths & annotation options
@@ -561,6 +629,177 @@ if isempty(op.qc_figs_savedir)
         op.qc_figs_savedir = fullfile(sync_source_dir, 'sync_qc_figs');
     else
         op.qc_figs_savedir = fullfile(pwd, 'sync_qc_figs');
+    end
+end
+end
+
+% -------------------------------------------------------------------------
+function [gtc_sec, mat_filepath] = resolve_master_gtc_start(master_audio_path, op)
+% Locate the unique master .mat datafile matching <stem_without_suffix><master_data_suffix>*.mat
+% in the master audio file's directory and extract fileStartTime_dt as seconds since midnight.
+[mas_dir, mas_stem, ~] = fileparts(master_audio_path);
+
+% Strip the final '_<suffix>' token from master audio stem (e.g., '_voice')
+uscore_idxs = strfind(mas_stem, '_');
+if isempty(uscore_idxs)
+    error('sync_audio_and_annot:InvalidMasterStem', ...
+        'Master filename "%s" has no underscore suffix to replace with "%s".', ...
+        mas_stem, op.master_data_suffix);
+end
+stem_prefix = mas_stem(1:uscore_idxs(end));
+clean_suffix = regexprep(op.master_data_suffix, '^_+', '');
+target_substr = [stem_prefix, clean_suffix];
+
+% Search master_dir for files containing target_substr and ending in .mat
+listing = dir(fullfile(mas_dir, '*.mat'));
+matches = {};
+for k = 1:numel(listing)
+    if listing(k).isdir, continue; end
+    if contains(listing(k).name, target_substr)
+        matches{end+1} = fullfile(mas_dir, listing(k).name); %#ok<AGROW>
+    end
+end
+
+if isempty(matches)
+    error('sync_audio_and_annot:MasterDataNotFound', ...
+        'No .mat file matching "*%s*.mat" found in directory: %s', target_substr, mas_dir);
+elseif numel(matches) > 1
+    error('sync_audio_and_annot:MultipleMasterDataFiles', ...
+        'Found %d .mat files matching "*%s*.mat" in %s (expected exactly 1):\n  %s', ...
+        numel(matches), target_substr, mas_dir, strjoin(matches, '\n  '));
+end
+
+mat_filepath = matches{1};
+loaded = load(mat_filepath, op.master_data_varname);
+if ~isfield(loaded, op.master_data_varname)
+    error('sync_audio_and_annot:MissingMasterVar', ...
+        'Variable "%s" not found in master datafile: %s', op.master_data_varname, mat_filepath);
+end
+
+m_struct = loaded.(op.master_data_varname);
+if ~isstruct(m_struct) || ~isfield(m_struct, op.master_data_fieldname)
+    error('sync_audio_and_annot:MissingMasterField', ...
+        'Field "%s" not found in %s inside: %s', ...
+        op.master_data_fieldname, op.master_data_varname, mat_filepath);
+end
+
+raw_dt = m_struct.(op.master_data_fieldname);
+gtc_sec = convert_timestamp_to_sec_since_midnight(raw_dt, mat_filepath);
+end
+
+% -------------------------------------------------------------------------
+function sec_midnight = convert_timestamp_to_sec_since_midnight(raw_dt, context_path)
+% Convert a MATLAB datetime, datenum, or timestamp string (e.g.
+% '24-Jul-2025 16:37:32.890') to seconds since midnight (double).
+if isdatetime(raw_dt)
+    if numel(raw_dt) ~= 1 || isnat(raw_dt)
+        error('sync_audio_and_annot:InvalidTimestamp', ...
+            'Invalid or NaT datetime in %s', context_path);
+    end
+    sec_midnight = seconds(timeofday(raw_dt));
+elseif ischar(raw_dt) || isstring(raw_dt)
+    dt_obj = datetime(strtrim(char(raw_dt)));
+    if isnat(dt_obj)
+        error('sync_audio_and_annot:InvalidTimestamp', ...
+            'Could not parse timestamp "%s" in %s', char(raw_dt), context_path);
+    end
+    sec_midnight = seconds(timeofday(dt_obj));
+elseif isnumeric(raw_dt) && isscalar(raw_dt) && isfinite(raw_dt)
+    % Assume MATLAB serial datenum if > 1e5, otherwise already seconds
+    if raw_dt > 1e5
+        dt_obj = datetime(raw_dt, 'ConvertFrom', 'datenum');
+        sec_midnight = seconds(timeofday(dt_obj));
+    else
+        sec_midnight = double(raw_dt);
+    end
+else
+    error('sync_audio_and_annot:UnsupportedTimestampType', ...
+        'Unsupported timestamp type (%s) in %s', class(raw_dt), context_path);
+end
+end
+
+% -------------------------------------------------------------------------
+function str_out = format_sec_since_midnight(sec_val)
+hrs  = floor(sec_val / 3600);
+mins = floor(mod(sec_val, 3600) / 60);
+secs = mod(sec_val, 60);
+str_out = sprintf('%02d:%02d:%06.3f', hrs, mins, secs);
+end
+
+% -------------------------------------------------------------------------
+function validate_no_master_overlaps(master_intervals)
+% Throw an error if any two master recordings overlap in GTC [starts, ends).
+n_m = numel(master_intervals);
+if n_m < 2
+    return;
+end
+for i = 1:n_m-1
+    for j = i+1:n_m
+        s1 = master_intervals(i).starts; e1 = master_intervals(i).ends;
+        s2 = master_intervals(j).starts; e2 = master_intervals(j).ends;
+        if (s1 < e2) && (s2 < e1)
+            ov_sec = min(e1, e2) - max(s1, s2);
+            error('sync_audio_and_annot:OverlappingMasters', ...
+                ['Master files have overlapping GTC times (overlap = %.3f s):\n' ...
+                 '  1) [%s] %s : [%.3f, %.3f] s\n' ...
+                 '  2) [%s] %s : [%.3f, %.3f] s'], ...
+                ov_sec, ...
+                master_intervals(i).group, master_intervals(i).file, s1, e1, ...
+                master_intervals(j).group, master_intervals(j).file, s2, e2);
+        end
+    end
+end
+end
+
+% -------------------------------------------------------------------------
+function overlaps = find_same_suffix_overlaps(sync_out)
+% Find all pairs of rows in sync_out with valid GTC [starts, ends) that share
+% the same filename suffix (final '_<suffix>' token before extension) and
+% overlap in time.
+overlaps = struct('suffix', {}, 'file1', {}, 'starts1', {}, 'ends1', {}, ...
+    'file2', {}, 'starts2', {}, 'ends2', {}, 'overlap_sec', {});
+
+n = height(sync_out);
+suffixes = repmat({''}, n, 1);
+fnames   = repmat({''}, n, 1);
+valid    = false(n, 1);
+
+for i = 1:n
+    s = sync_out.starts(i);
+    e = sync_out.ends(i);
+    if ~isfinite(s) || ~isfinite(e) || e <= s
+        continue;
+    end
+    fn = get_display_filename(sync_out, i);
+    [~, stem, ~] = fileparts(fn);
+    us = strfind(stem, '_');
+    if isempty(us)
+        suf = stem;
+    else
+        suf = stem(us(end)+1:end);
+    end
+    fnames{i}   = fn;
+    suffixes{i} = suf;
+    valid(i)    = true;
+end
+
+valid_idxs = find(valid);
+for a = 1:numel(valid_idxs)-1
+    i = valid_idxs(a);
+    for b = a+1:numel(valid_idxs)
+        j = valid_idxs(b);
+        if strcmpi(suffixes{i}, suffixes{j})
+            s1 = sync_out.starts(i); e1 = sync_out.ends(i);
+            s2 = sync_out.starts(j); e2 = sync_out.ends(j);
+            if (s1 < e2) && (s2 < e1)
+                ov_sec = min(e1, e2) - max(s1, s2);
+                overlaps(end+1) = struct( ...
+                    'suffix', suffixes{i}, ...
+                    'file1', fnames{i}, 'starts1', s1, 'ends1', e1, ...
+                    'file2', fnames{j}, 'starts2', s2, 'ends2', e2, ...
+                    'overlap_sec', ov_sec); %#ok<AGROW>
+            end
+        end
     end
 end
 end
@@ -673,8 +912,6 @@ end
 
 % -------------------------------------------------------------------------
 function vals_out = expand_criterion_values(raw_val)
-% Convert a single scalar or a cell/string/numeric array of criterion values
-% into a flat cell array of trimmed character vectors.
 if iscell(raw_val)
     vals_out = {};
     for i = 1:numel(raw_val)
@@ -736,7 +973,6 @@ if isempty(full_p) || isfile(full_p)
     return;
 end
 
-% Normalize path separators
 full_p_norm = strrep(strrep(full_p, '\', filesep), '/', filesep);
 if isfile(full_p_norm)
     full_p = full_p_norm;
@@ -744,7 +980,6 @@ if isfile(full_p_norm)
 end
 
 if ~isempty(base_dir)
-    % 1. Check relative to sync_in directory and up to 4 ancestor levels
     anc = base_dir;
     for up = 0:4
         if up > 0
@@ -759,7 +994,6 @@ if ~isempty(base_dir)
         end
     end
 
-    % 2. Remap shared dataset root across machines
     markers = {'R01-SML_data_shared', 'sourcedata', 'derivatives'};
     for m = 1:numel(markers)
         mk = markers{m};
@@ -805,7 +1039,6 @@ if is_video
         reason = sprintf('Extracted .wav audio not found for video: %s', audio_path);
         return;
     end
-    % Basic duration consistency check between video and extracted .wav
     try
         ainfo = audioinfo(audio_path);
         wav_dur = ainfo.Duration;
@@ -837,7 +1070,6 @@ function [y_cond, dur_sec] = load_and_condition_audio(filepath, op)
 [y_raw, fs_raw] = audioread(filepath);
 dur_sec = size(y_raw, 1) / fs_raw;
 
-% Convert stereo/multi-channel to mono (pick cleaner channel if one is dead/clipped)
 if size(y_raw, 2) > 1
     rms_ch = rms(y_raw, 1);
     if max(rms_ch) > 10 * min(rms_ch) && min(rms_ch) < 1e-4
@@ -851,7 +1083,6 @@ else
 end
 clear y_raw;
 
-% Resample to common target_fs
 if fs_raw ~= op.target_fs
     [p, q] = rat(op.target_fs / fs_raw, 1e-6);
     if exist('resample', 'file')
@@ -866,7 +1097,6 @@ else
 end
 clear y_mono;
 
-% Zero-phase bandpass filter within shared speech band
 nyq = op.target_fs / 2;
 bp = [max(20, op.bandpass_hz(1)), min(0.95 * nyq, op.bandpass_hz(2))];
 if exist('butter', 'file') && exist('filtfilt', 'file')
@@ -898,18 +1128,15 @@ env_mov = sqrt(movmean(y_mov.^2, win_samps));
 env_mas = env_mas(1:decim_fac:end);
 env_mov = env_mov(1:decim_fac:end);
 
-% Sliding local z-score to handle speaker distance differences
 z_win = max(5, round(op.local_z_sec * fs_env));
 env_mas_z = (env_mas - movmean(env_mas, z_win)) ./ max(movstd(env_mas, z_win), 1e-6);
 env_mov_z = (env_mov - movmean(env_mov, z_win)) ./ max(movstd(env_mov, z_win), 1e-6);
 
-% Compute FFT normalized cross-correlation across all valid overlaps for QC & unseeded lag
 [r_global, lags_env] = norm_xcorr_fft(env_mas_z, env_mov_z);
 lags_sec = lags_env / fs_env;
 [r_glob_peak, idx_glob] = max(r_global);
 lag_glob_sec = parabolic_peak_interp(r_global, lags_sec, idx_glob);
 
-% Peak-to-sidelobe Z-score (exclude +-0.15 s around peak)
 bg_mask = abs(lags_sec - lag_glob_sec) > 0.15;
 if any(bg_mask)
     mu_bg  = mean(r_global(bg_mask));
@@ -1029,7 +1256,6 @@ end
 
 clock_drift_ppm = (w_fit - 1) * 1e6;
 
-% Manual landmark discrepancy check
 if landmarks.valid
     err_t1_ms = ((w_fit * landmarks.t_mov_1 + off_fit) - landmarks.t_mas_1) * 1000;
     err_t2_ms = ((w_fit * landmarks.t_mov_2 + off_fit) - landmarks.t_mas_2) * 1000;
@@ -1040,7 +1266,6 @@ else
     max_err_ms = NaN;
 end
 
-% Evaluate audio QC cutoffs
 fail_reasons = {};
 if r_median < op.qc_min_corr
     fail_reasons{end+1} = sprintf('r_median=%.3f < %.3f', r_median, op.qc_min_corr);
@@ -1249,7 +1474,7 @@ for z = 1:2
         plot(t_mov_warped(v_idx), -ev, 'b-', 'LineWidth', 1.1);
     end
     yline(0, 'k:');
-    xlabel('Master Time (s)');
+    xlabel('Master File Time (s)');
     ylabel('Norm Env (+Mas / -Mov)');
     title(zoom_titles{z});
     grid on;
@@ -1266,7 +1491,7 @@ end
 end
 
 % -------------------------------------------------------------------------
-function [synced_annot_paths, total_clips] = process_annotation_files(mov_audio_path, orig_media_path, warpfactor, offset, op)
+function [synced_annot_paths, total_clips] = process_annotation_files(mov_audio_path, orig_media_path, warpfactor, offset, mas_gtc_start, op)
 synced_annot_paths = {};
 total_clips = 0;
 
@@ -1351,15 +1576,16 @@ for m = 1:numel(matched_files)
     s_rel = get_numeric_col(atbl, 'starts_file_relative');
     e_rel = get_numeric_col(atbl, 'ends_file_relative');
 
-    starts_mas = warpfactor * s_rel + offset;
-    ends_mas   = warpfactor * e_rel + offset;
-    dur_mas    = ends_mas - starts_mas;
+    % Convert to Global Time Coordinates (GTC = master GTC start + time since master file start)
+    starts_gtc = mas_gtc_start + (warpfactor * s_rel + offset);
+    ends_gtc   = mas_gtc_start + (warpfactor * e_rel + offset);
+    dur_gtc    = ends_gtc - starts_gtc;
 
     drop_cols = intersect(atbl.Properties.VariableNames, ...
         {'starts', 'ends', 'duration', 'starts_file_relative', 'ends_file_relative'}, 'stable');
     other_cols = setdiff(atbl.Properties.VariableNames, drop_cols, 'stable');
 
-    new_atbl = table(starts_mas, ends_mas, dur_mas, ...
+    new_atbl = table(starts_gtc, ends_gtc, dur_gtc, ...
         'VariableNames', {'starts', 'ends', 'duration'});
     if ~isempty(other_cols)
         new_atbl = [new_atbl, atbl(:, other_cols)]; %#ok<AGROW>
@@ -1426,7 +1652,7 @@ end
 end
 
 % -------------------------------------------------------------------------
-function print_sync_summary(aligned_log, skipped_log, op)
+function print_sync_summary(aligned_log, skipped_log, same_suffix_overlaps, op)
 fprintf('\n====================================================================\n');
 fprintf('SYNC SUMMARY\n');
 fprintf('====================================================================\n');
@@ -1438,8 +1664,8 @@ else
     for i = 1:numel(aligned_log)
         a = aligned_log(i);
         fprintf('   [%s] %s  -->  %s\n', a.group, a.moving_file, a.master_file);
-        fprintf('      Status: SUCCESS (%s) | warpfactor = %.8f | offset = %.4f s\n', ...
-            a.method, a.warpfactor, a.offset);
+        fprintf('      Status: SUCCESS (%s) | warpfactor = %.8f | offset = %.4f s | Master GTC start = %.3f s\n', ...
+            a.method, a.warpfactor, a.offset, a.master_gtc_start);
         fprintf('      QC Metrics: r_median = %.3f | Clock Drift = %+.1f ppm | Landmark Err: dt1 = %+.1f ms, dt2 = %+.1f ms\n', ...
             a.r_median, a.clock_drift_ppm, a.err_t1_ms, a.err_t2_ms);
         if isempty(a.annot_files)
@@ -1466,7 +1692,19 @@ else
     end
 end
 
-fprintf('\n3. OUTPUT LOCATIONS:\n');
+fprintf('\n3. SAME-SUFFIX OVERLAPPING FILES IN GTC (%d overlap(s)):\n', numel(same_suffix_overlaps));
+if isempty(same_suffix_overlaps)
+    fprintf('   (None)\n');
+else
+    for i = 1:numel(same_suffix_overlaps)
+        ov = same_suffix_overlaps(i);
+        fprintf('   [Suffix: _%s] Overlap = %.3f s:\n', ov.suffix, ov.overlap_sec);
+        fprintf('      A: %s  [%.3f, %.3f] s\n', ov.file1, ov.starts1, ov.ends1);
+        fprintf('      B: %s  [%.3f, %.3f] s\n', ov.file2, ov.starts2, ov.ends2);
+    end
+end
+
+fprintf('\n4. OUTPUT LOCATIONS:\n');
 fprintf('   Synced table saved to : %s\n', op.sync_table_savename);
 if op.qc_save_figs
     fprintf('   QC figures saved to   : %s\n', op.qc_figs_savedir);
