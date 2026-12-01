@@ -17,109 +17,115 @@ function [sync_out, op_out] = sync_audio_and_annot(sync_in, op)
 % OPTIONS STRUCT (op) PARAMETERS AND DEFAULTS
 % =========================================================================
 %   --- Grouping, Filtering & Landmarks ---
-%   op.grouping_columns         : (default: 'step') Column name (char/string)
-%                                 or cell array of column names (e.g.,
-%                                 {'step','task'} or {'task','run'}) defining
-%                                 recording time blocks. Each group must have
-%                                 exactly 1 row with master == 1.
-%   op.include_criteria         : (default: {}) Cell array of even length
-%                                 {'col1',val1,'col2',val2,...} specifying
-%                                 which moving rows to include. Each val can
-%                                 be a single value OR a cell/string/numeric
-%                                 array of multiple allowed values for that
-%                                 column (e.g., {'step',{'Z001','C001'}}).
-%                                 Empty = include all moving rows.
-%   op.exclude_criteria         : (default: {}) Cell array of even length
-%                                 {'col1',val1,...} specifying moving rows
-%                                 to exclude (supports single or multi-value
-%                                 cells like {'step',{'Z001','C001'}}; takes
-%                                 precedence over include_criteria).
-%   op.landmarks_required       : (default: false) Logical/numeric flag. If
-%                                 true, only sync moving/master pairs where
-%                                 both rows have valid t1 and t2 landmarks
-%                                 (overrides include_criteria if they conflict).
+%   op.grouping_columns          : (default: 'step') Column name (char/string)
+%                                  or cell array of column names (e.g.,
+%                                  {'step','task'} or {'task','run'}) defining
+%                                  recording time blocks. Each group must have
+%                                  exactly 1 row with master == 1.
+%   op.include_criteria          : (default: {}) Cell array of even length
+%                                  {'col1',val1,'col2',val2,...} specifying
+%                                  which moving rows to include. Each val can
+%                                  be a single value OR a cell/string/numeric
+%                                  array of multiple allowed values for that
+%                                  column (e.g., {'step',{'Z001','C001'}}).
+%                                  Empty = include all moving rows.
+%   op.exclude_criteria          : (default: {}) Cell array of even length
+%                                  {'col1',val1,...} specifying moving rows
+%                                  to exclude (supports single or multi-value
+%                                  cells like {'step',{'Z001','C001'}}; takes
+%                                  precedence over include_criteria).
+%   op.landmarks_required        : (default: false) Logical/numeric flag. If
+%                                  true, only sync moving/master pairs where
+%                                  both rows have valid t1 and t2 landmarks
+%                                  (overrides include_criteria if they conflict).
+%   op.manual_fallback_on_qc_fail: (default: 'prompt') Behavior when audio QC
+%                                  fails (~audio_qc_passed) but valid manual
+%                                  t1/t2 landmarks exist:
+%                                    'prompt' - Ask user [m]anual vs [f]ail
+%                                    'auto'   - Automatically accept manual t1/t2
+%                                    'never'  - Fail immediately without prompt
 %
 %   --- Master Datafile & Global Time Coordinates (GTC) ---
-%   op.master_data_suffix       : (default: 'CED_init') Suffix replacing the
-%                                 master audio filename's final '_<suffix>'
-%                                 to locate the master .mat metadata file.
-%   op.master_data_varname      : (default: 'preprocCED') Variable name inside
-%                                 the master .mat file holding timing info.
-%   op.master_data_fieldname    : (default: 'fileStartTime_dt') Field name on
-%                                 master_data_varname containing the master
-%                                 recording start timestamp (converted to
-%                                 GTC seconds since midnight).
+%   op.master_data_suffix        : (default: 'CED_init') Suffix replacing the
+%                                  master audio filename's final '_<suffix>'
+%                                  to locate the master .mat metadata file.
+%   op.master_data_varname       : (default: 'preprocCED') Variable name inside
+%                                  the master .mat file holding timing info.
+%   op.master_data_fieldname     : (default: 'fileStartTime_dt') Field name on
+%                                  master_data_varname containing the master
+%                                  recording start timestamp (converted to
+%                                  GTC seconds since midnight).
 %
 %   --- Paths & Output Naming ---
-%   op.sync_table_savename      : (default: '') Output path (.xlsx) for the
-%                                 synced table. Always saved as .xlsx (any
-%                                 .tsv/other extension is replaced with .xlsx).
-%                                 If empty, appends '_sync.xlsx' to sync_in
-%                                 filename, or saves to ./sync_<timestamp>.xlsx
-%                                 if sync_in is a table variable.
-%   op.annot_dir                : (default: {}) Char/string path or cell array
-%                                 of paths where annotation files live. Also
-%                                 searches one level down in 'unsynced/'. If
-%                                 empty, uses moving audio directories.
-%   op.annotation_file_suffixes : (default: {''}) Cell array of suffixes
-%                                 (e.g., {'scored','annotated',''}) matched on
-%                                 annotation filenames (with optional '_' or
-%                                 '-' prefix before the suffix).
-%   op.eventwise_audvid_dir     : (default: '') Top-level directory for chopped
-%                                 event-wise audio clips. If empty, audio
-%                                 chopping is skipped.
-%   op.event_audvid_buffer_sec  : (default: [1 1]) 2-element vector [pre post]
-%                                 in seconds specifying buffer around each
-%                                 annotated event when chopping audio.
+%   op.sync_table_savename       : (default: '') Output path (.xlsx) for the
+%                                  synced table. Always saved as .xlsx (any
+%                                  .tsv/other extension is replaced with .xlsx).
+%                                  If empty, appends '_sync.xlsx' to sync_in
+%                                  filename, or saves to ./sync_<timestamp>.xlsx
+%                                  if sync_in is a table variable.
+%   op.annot_dir                 : (default: {}) Char/string path or cell array
+%                                  of paths where annotation files live. Also
+%                                  searches one level down in 'unsynced/'. If
+%                                  empty, uses moving audio directories.
+%   op.annotation_file_suffixes  : (default: {''}) Cell array of suffixes
+%                                  (e.g., {'scored','annotated',''}) matched on
+%                                  annotation filenames (with optional '_' or
+%                                  '-' prefix before the suffix).
+%   op.eventwise_audvid_dir      : (default: '') Top-level directory for chopped
+%                                  event-wise audio clips. If empty, audio
+%                                  chopping is skipped.
+%   op.event_audvid_buffer_sec   : (default: [1 1]) 2-element vector [pre post]
+%                                  in seconds specifying buffer around each
+%                                  annotated event when chopping audio.
 %
 %   --- Signal Conditioning & Two-Stage Alignment ---
-%   op.target_fs                : (default: 10000) Common sample rate (Hz)
-%                                 used for cross-correlation.
-%   op.bandpass_hz              : (default: [100 4500]) Zero-phase bandpass
-%                                 filter cutoffs [low high] in Hz.
-%   op.env_win_ms               : (default: 25) RMS envelope window (ms) for
-%                                 Stage 1 coarse macro-alignment.
-%   op.env_fs                   : (default: 200) Envelope sample rate (Hz) for
-%                                 Stage 1 macro-alignment.
-%   op.local_z_sec              : (default: 10) Sliding z-score window (s) to
-%                                 equalize mic level differences in Stage 1.
-%   op.fine_win_sec             : (default: 20) Window length (s) for Stage 2
-%                                 piecewise local cross-correlation.
-%   op.fine_step_sec            : (default: 30) Step interval (s) between
-%                                 Stage 2 local correlation windows.
-%   op.fine_env_smooth_ms       : (default: 2) Rectified signal smoothing (ms)
-%                                 for Stage 2 fine correlation (handles room
-%                                 mic acoustic phase differences).
+%   op.target_fs                 : (default: 10000) Common sample rate (Hz)
+%                                  used for cross-correlation.
+%   op.bandpass_hz               : (default: [100 4500]) Zero-phase bandpass
+%                                  filter cutoffs [low high] in Hz.
+%   op.env_win_ms                : (default: 25) RMS envelope window (ms) for
+%                                  Stage 1 coarse macro-alignment.
+%   op.env_fs                    : (default: 200) Envelope sample rate (Hz) for
+%                                  Stage 1 macro-alignment.
+%   op.local_z_sec               : (default: 10) Sliding z-score window (s) to
+%                                  equalize mic level differences in Stage 1.
+%   op.fine_win_sec              : (default: 20) Window length (s) for Stage 2
+%                                  piecewise local cross-correlation.
+%   op.fine_step_sec             : (default: 30) Step interval (s) between
+%                                  Stage 2 local correlation windows.
+%   op.fine_env_smooth_ms        : (default: 2) Rectified signal smoothing (ms)
+%                                  for Stage 2 fine correlation (handles room
+%                                  mic acoustic phase differences).
 %   op.fine_search_rad_seeded_sec   : (default: 0.5) Local lag search radius
-%                                 (s) around manual t1/t2 seed trajectory.
+%                                     (s) around manual t1/t2 seed trajectory.
 %   op.fine_search_rad_unseeded_sec : (default: 1.5) Local lag search radius
-%                                 (s) around Stage 1 global lag when unseeded.
-%   op.inlier_tol_ms            : (default: 20) Residual threshold (ms) for
-%                                 counting a Stage 2 window as an inlier.
+%                                     (s) around Stage 1 global lag when unseeded.
+%   op.inlier_tol_ms             : (default: 20) Residual threshold (ms) for
+%                                  counting a Stage 2 window as an inlier.
 %
 %   --- Quality Control (QC) Cutoffs & Plotting ---
-%   op.qc_min_corr              : (default: 0.25) Minimum median active-window
-%                                 Pearson correlation (r_median).
-%   op.qc_min_peak_z            : (default: 6.0) Minimum peak-to-sidelobe
-%                                 Z-score (Z_peak).
-%   op.qc_min_inlier_frac       : (default: 0.50) Minimum fraction of active
-%                                 windows agreeing with linear drift fit.
-%   op.qc_min_inlier_win        : (default: 4) Minimum count of inlier windows.
-%   op.qc_max_resid_ms          : (default: 15.0) Maximum inlier residual
-%                                 RMSE (ms) from linear clock model.
-%   op.qc_max_warp_ppm          : (default: 2000) Maximum clock drift magnitude
-%                                 |warpfactor - 1| * 1e6 (ppm).
-%   op.qc_max_landmark_err_ms   : (default: 250) Maximum discrepancy (ms)
-%                                 between auto-alignment and manual t1/t2
-%                                 landmarks before prompting the user.
-%   op.qc_save_figs             : (default: true) Save 3-panel diagnostic QC
-%                                 PNG figure for each aligned pair.
-%   op.show_qc_figs             : (default: false) Display QC figures on screen
-%                                 (true/'on' or false/'off').
-%   op.qc_figs_savedir          : (default: '') Directory to save QC figures.
-%                                 If empty, creates 'sync_qc_figs' inside the
-%                                 input sync_in file's folder (or pwd if
-%                                 sync_in was passed as a table variable).
+%   op.qc_min_corr               : (default: 0.25) Minimum median active-window
+%                                  Pearson correlation (r_median).
+%   op.qc_min_peak_z             : (default: 6.0) Minimum peak-to-sidelobe
+%                                  Z-score (Z_peak).
+%   op.qc_min_inlier_frac        : (default: 0.50) Minimum fraction of active
+%                                  windows agreeing with linear drift fit.
+%   op.qc_min_inlier_win         : (default: 4) Minimum count of inlier windows.
+%   op.qc_max_resid_ms           : (default: 15.0) Maximum inlier residual
+%                                  RMSE (ms) from linear clock model.
+%   op.qc_max_warp_ppm           : (default: 2000) Maximum clock drift magnitude
+%                                  |warpfactor - 1| * 1e6 (ppm).
+%   op.qc_max_landmark_err_ms    : (default: 250) Maximum discrepancy (ms)
+%                                  between auto-alignment and manual t1/t2
+%                                  landmarks before prompting the user.
+%   op.qc_save_figs              : (default: true) Save 3-panel diagnostic QC
+%                                  PNG figure for each aligned pair.
+%   op.show_qc_figs              : (default: false) Display QC figures on screen
+%                                  (true/'on' or false/'off').
+%   op.qc_figs_savedir           : (default: '') Directory to save QC figures.
+%                                  If empty, creates 'sync_qc_figs' inside the
+%                                  input sync_in file's folder (or pwd if
+%                                  sync_in was passed as a table variable).
 %
 % OUTPUTS:
 %   sync_out : Updated sync table with 'starts', 'ends', 'duration' (in GTC
@@ -159,7 +165,7 @@ aligned_log = struct('group', {}, 'moving_file', {}, 'master_file', {}, ...
     'r_median', {}, 'clock_drift_ppm', {}, 'err_t1_ms', {}, 'err_t2_ms', {}, ...
     'qc_passed', {}, 'annot_files', {}, 'n_clips', {});
 skipped_log = struct('group', {}, 'file', {}, 'reason', {});
-master_intervals = struct('group', {}, 'file', {}, 'starts', {}, 'ends', {});
+master_intervals = struct('group', {}, 'file', {}, 'filepath', {}, 'starts', {}, 'ends', {});
 
 %% 2. Group Rows & Process Each Recording Block
 [group_ids, group_labels] = resolve_group_keys(sync_tbl, op_out.grouping_columns);
@@ -313,7 +319,7 @@ for g = 1:n_groups
                 g_label, mov_disp, master_disp, fig_path);
         end
 
-        % Evaluate QC decision & handle >250 ms manual landmark discrepancy
+        % Evaluate QC decision & handle manual landmark fallback options
         align_success = false;
         align_method  = 'auto';
         final_w       = NaN;
@@ -321,8 +327,41 @@ for g = 1:n_groups
         fail_reason   = '';
 
         if ~res.audio_qc_passed
-            fail_reason = sprintf('Failed audio QC (%s)', strjoin(res.qc_fail_reasons, '; '));
-            sync_out.sync_status{m_idx} = 'failed_qc';
+            if landmarks.valid && ~strcmpi(op_out.manual_fallback_on_qc_fail, 'never')
+                if strcmpi(op_out.manual_fallback_on_qc_fail, 'auto')
+                    choice = 'm';
+                else
+                    fprintf('\n*** AUDIO QC FAILED, BUT MANUAL LANDMARKS EXIST [%s] ***\n', g_label);
+                    fprintf('  Moving file : %s\n', mov_disp);
+                    fprintf('  Master file : %s\n', master_disp);
+                    fprintf('  QC failure  : %s\n', strjoin(res.qc_fail_reasons, '; '));
+                    fprintf('  Manual t1/t2: warpfactor = %.8f (%.1f ppm), offset = %.4f s\n', ...
+                        landmarks.w_manual, (landmarks.w_manual - 1)*1e6, landmarks.off_manual);
+
+                    choice = '';
+                    while ~ismember(choice, {'m', 'f'})
+                        raw_in = input('  Choose [m] to accept manual t1/t2 solution, or [f] to mark sync as FAILED: ', 's');
+                        choice = lower(strtrim(raw_in));
+                        if strcmp(choice, 'manual'), choice = 'm'; end
+                        if ismember(choice, {'fail', 'failed', 'reject'}), choice = 'f'; end
+                    end
+                end
+
+                if strcmp(choice, 'm')
+                    align_success = true;
+                    align_method  = 'manual_fallback_qc_fail';
+                    final_w       = landmarks.w_manual;
+                    final_off     = landmarks.off_manual;
+                    sync_out.sync_status{m_idx} = 'aligned_manual_fallback';
+                else
+                    fail_reason = sprintf('Failed audio QC (%s) and user rejected manual fallback', ...
+                        strjoin(res.qc_fail_reasons, '; '));
+                    sync_out.sync_status{m_idx} = 'failed_qc';
+                end
+            else
+                fail_reason = sprintf('Failed audio QC (%s)', strjoin(res.qc_fail_reasons, '; '));
+                sync_out.sync_status{m_idx} = 'failed_qc';
+            end
         elseif landmarks.valid && (res.landmark_max_err_ms > op_out.qc_max_landmark_err_ms)
             % Prompt user when manual landmarks disagree with auto-alignment by >250 ms
             fprintf('\n*** MANUAL LANDMARK DISCREPANCY ALERT [%s] ***\n', g_label);
@@ -435,6 +474,7 @@ for g = 1:n_groups
         master_intervals(end+1) = struct( ...
             'group', g_label, ...
             'file', master_disp, ...
+            'filepath', master_path, ...
             'starts', mas_gtc_start, ...
             'ends', mas_end_gtc); %#ok<AGROW>
     end
@@ -442,7 +482,7 @@ end
 
 %% 3. Validate Non-Overlapping Master Times & Detect Same-Suffix Overlaps
 validate_no_master_overlaps(master_intervals);
-same_suffix_overlaps = find_same_suffix_overlaps(sync_out);
+same_suffix_overlaps = find_same_suffix_overlaps(sync_out, sync_source_dir);
 
 %% 4. Save Updated Sync Table (Always .xlsx) & Print End-of-Run Summary
 save_dir = fileparts(op_out.sync_table_savename);
@@ -538,6 +578,16 @@ if ~isfield(op, 'landmarks_required') || isempty(op.landmarks_required)
     op.landmarks_required = false;
 else
     op.landmarks_required = is_true_flag(op.landmarks_required);
+end
+
+if ~isfield(op, 'manual_fallback_on_qc_fail') || isempty(op.manual_fallback_on_qc_fail)
+    op.manual_fallback_on_qc_fail = 'prompt';
+else
+    op.manual_fallback_on_qc_fail = lower(strtrim(char(op.manual_fallback_on_qc_fail)));
+    if ~ismember(op.manual_fallback_on_qc_fail, {'prompt', 'auto', 'never'})
+        error('sync_audio_and_annot:InvalidOption', ...
+            'op.manual_fallback_on_qc_fail must be ''prompt'', ''auto'', or ''never''.');
+    end
 end
 
 % Master datafile & GTC options
@@ -705,7 +755,6 @@ elseif ischar(raw_dt) || isstring(raw_dt)
     end
     sec_midnight = seconds(timeofday(dt_obj));
 elseif isnumeric(raw_dt) && isscalar(raw_dt) && isfinite(raw_dt)
-    % Assume MATLAB serial datenum if > 1e5, otherwise already seconds
     if raw_dt > 1e5
         dt_obj = datetime(raw_dt, 'ConvertFrom', 'datenum');
         sec_midnight = seconds(timeofday(dt_obj));
@@ -728,19 +777,24 @@ end
 
 % -------------------------------------------------------------------------
 function validate_no_master_overlaps(master_intervals)
-% Throw an error if any two master recordings overlap in GTC [starts, ends).
+% Throw an error if any two DIFFERENT master recordings overlap in GTC [starts, ends).
+% Groups referencing the exact same master file are permitted to overlap.
 n_m = numel(master_intervals);
 if n_m < 2
     return;
 end
 for i = 1:n_m-1
     for j = i+1:n_m
+        if is_same_file_ref(master_intervals(i), master_intervals(j))
+            continue;
+        end
+
         s1 = master_intervals(i).starts; e1 = master_intervals(i).ends;
         s2 = master_intervals(j).starts; e2 = master_intervals(j).ends;
         if (s1 < e2) && (s2 < e1)
             ov_sec = min(e1, e2) - max(s1, s2);
             error('sync_audio_and_annot:OverlappingMasters', ...
-                ['Master files have overlapping GTC times (overlap = %.3f s):\n' ...
+                ['Different master files have overlapping GTC times (overlap = %.3f s):\n' ...
                  '  1) [%s] %s : [%.3f, %.3f] s\n' ...
                  '  2) [%s] %s : [%.3f, %.3f] s'], ...
                 ov_sec, ...
@@ -752,17 +806,29 @@ end
 end
 
 % -------------------------------------------------------------------------
-function overlaps = find_same_suffix_overlaps(sync_out)
-% Find all pairs of rows in sync_out with valid GTC [starts, ends) that share
-% the same filename suffix (final '_<suffix>' token before extension) and
-% overlap in time.
+function tf = is_same_file_ref(m1, m2)
+p1 = strrep(strrep(strtrim(m1.filepath), '\', filesep), '/', filesep);
+p2 = strrep(strrep(strtrim(m2.filepath), '\', filesep), '/', filesep);
+if ~isempty(p1) && ~isempty(p2)
+    tf = strcmpi(p1, p2);
+else
+    tf = strcmpi(strtrim(m1.file), strtrim(m2.file));
+end
+end
+
+% -------------------------------------------------------------------------
+function overlaps = find_same_suffix_overlaps(sync_out, base_dir)
+% Find all pairs of DISTINCT files in sync_out with valid GTC [starts, ends)
+% that share the same filename suffix (final '_<suffix>' token before extension)
+% and overlap in time.
 overlaps = struct('suffix', {}, 'file1', {}, 'starts1', {}, 'ends1', {}, ...
     'file2', {}, 'starts2', {}, 'ends2', {}, 'overlap_sec', {});
 
 n = height(sync_out);
-suffixes = repmat({''}, n, 1);
-fnames   = repmat({''}, n, 1);
-valid    = false(n, 1);
+suffixes  = repmat({''}, n, 1);
+fnames    = repmat({''}, n, 1);
+fullpaths = repmat({''}, n, 1);
+valid     = false(n, 1);
 
 for i = 1:n
     s = sync_out.starts(i);
@@ -771,6 +837,7 @@ for i = 1:n
         continue;
     end
     fn = get_display_filename(sync_out, i);
+    fp = resolve_media_path(sync_out, i, base_dir);
     [~, stem, ~] = fileparts(fn);
     us = strfind(stem, '_');
     if isempty(us)
@@ -778,9 +845,10 @@ for i = 1:n
     else
         suf = stem(us(end)+1:end);
     end
-    fnames{i}   = fn;
-    suffixes{i} = suf;
-    valid(i)    = true;
+    fnames{i}    = fn;
+    fullpaths{i} = strrep(strrep(strtrim(fp), '\', filesep), '/', filesep);
+    suffixes{i}  = suf;
+    valid(i)     = true;
 end
 
 valid_idxs = find(valid);
@@ -788,6 +856,11 @@ for a = 1:numel(valid_idxs)-1
     i = valid_idxs(a);
     for b = a+1:numel(valid_idxs)
         j = valid_idxs(b);
+        % Skip if both rows refer to the exact same file
+        if (~isempty(fullpaths{i}) && strcmpi(fullpaths{i}, fullpaths{j})) || ...
+           (isempty(fullpaths{i}) && strcmpi(fnames{i}, fnames{j}))
+            continue;
+        end
         if strcmpi(suffixes{i}, suffixes{j})
             s1 = sync_out.starts(i); e1 = sync_out.ends(i);
             s2 = sync_out.starts(j); e2 = sync_out.ends(j);
