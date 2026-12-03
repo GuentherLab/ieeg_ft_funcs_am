@@ -46,21 +46,22 @@ op.drop_previous_asr_rows = 1;
 % Open the audio + TextGrid in Praat at the end for quality checks
 op.open_praat = 1;
 
-op.python_exe = 'C:\Users\amsme\AppData\Local\Programs\Python\Python311\python.exe';
+op.python_exe = 'C:\Program Files\Python312\python.exe';
 op.ffmpeg_exe = 'ffmpeg';
 op.praat_exe  = 'praat';
 
         %%%%%%%%%%%%%%% PATHS %%%%%%%%%%%%%%%
 
 % Video to analyze (audio files .wav/.flac/.mp3/.m4a also work)
-paths.video = ['Y:\DBS\sourcedata\sub-', op.sub, '\video\sub-', op.sub, '_video.mp4'];   % <-- SET
+% paths.video = ['Y:\DBS\sourcedata\sub-', op.sub, '\video\sub-', op.sub, '_video.mp4'];   % <-- SET
+paths.video = 'C:\temp\sap022\sub-sap022_20261102.mp4'; 
 
 % LP's annotation table from the Disfluency Annotator GUI (.xlsx or .csv).
 % Leave empty ('') to run on the video alone.
-paths.annot_table = '';   % <-- SET (optional)
+paths.annot_table = 'sub-sap022_20261102_annot-disfluencies (updated formatting).xlsx';   % <-- SET (optional)
 
 % Output folder. '' = folder of the annotation table (or of the video if none)
-paths.out_dir = '';
+paths.out_dir = 'C:\temp\sap022';
 
 
 %% ==================== SETUP: INPUTS, OUTPUT NAMES, OVERWRITE CHECK ====================
