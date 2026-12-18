@@ -95,6 +95,34 @@ switch proj_str
             PATH_TRIAL_AUDIO = [PATH_DER_SUB, filesep, 'trial-audio']; 
         end
 
+     case 'EM' % MGH
+        setpaths_dbs_seq()
+    
+        SESSION = 'intraop'; % we're rarely interested in training/preop data - no ephys associated with it
+
+        PATH_DER_SUB = [PATH_DER filesep 'sub-' op.sub];  
+        PATH_PREPROC = [PATH_DER_SUB filesep 'preproc'];
+        PATH_ANNOT = [PATH_DER_SUB filesep 'annot'];
+        PATH_FIELDTRIP = [PATH_DER_SUB filesep 'fieldtrip']; % fieldtrip data, not fieldtrip code
+
+        PATH_SRC_SUB = [PATH_SRC filesep 'sub-' op.sub];  
+        PATH_SRC_SESS = [PATH_SRC_SUB filesep 'ses-' SESSION]; 
+        PATH_AUDIO = [PATH_SRC_SESS filesep 'audio']; 
+        PATH_TASK = [PATH_SRC_SESS filesep 'task']; 
+
+        % check for which main task was run
+        if any(arrayfun(@(p) ~isempty(dir(fullfile(p, "*smsl*"))), string(PATH_TASK)))
+            TASK = 'smsl'; 
+            PATH_AEC = [PATH_DER_SUB filesep 'aec']; 
+            PATH_SCORING = [PATH_DER_SUB filesep 'analysis' filesep 'task-', TASK, '_scoring'];
+            PATH_ANALYSIS = [PATH_DER_SUB filesep 'analysis'];
+            PATH_TRIAL_AUDIO = [PATH_ANALYSIS filesep 'task-', TASK, '_trial-audio'];
+            PATH_TRIAL_AUDIO_INTRAOP_GO = [PATH_TRIAL_AUDIO filesep 'ses-', SESSION, '_go-trials'];
+            PATH_TRIAL_AUDIO_INTRAOP_STOP = [PATH_TRIAL_AUDIO filesep 'ses-', SESSION, '_stop-trials']; 
+        elseif any(arrayfun(@(p) ~isempty(dir(fullfile(p, "*daf*"))), string(PATHS_TASK)))
+            TASK = 'daf';
+            PATH_TRIAL_AUDIO = [PATH_DER_SUB, filesep, 'trial-audio']; 
+        end
 
         % string (including filepath) at beginning of all fieldtrip filenames for this subj
         FT_FILE_PREFIX = [PATH_FIELDTRIP, filesep, 'sub-', op.sub, '_ses-' SESSION '_task-' TASK, '_ft-'];

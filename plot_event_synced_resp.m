@@ -15,6 +15,7 @@ function [region_synced, op_out] = plot_event_synced_resp(resp, subs, op)
 %                                      .spec  - Cell array of key-value criteria, e.g. {{'type','speech_epoch'},{'delay',{0 228}}}
 %                                      .color - Custom RGB/[R G B] or string color (if empty, uses trace_colors)
 %          .trace_colors             - Default colormap string or N x 3 RGB matrix (default 'lines')
+%          .subs_to_plot             - Cell array of subject IDs to plot (default {} -> all subjects)
 %          .regions_to_plot          - Cell array of region names to plot (default {} -> all regions)
 %          .analyze_responsive_elcs_only - 1 to filter resp.rspv==1, 0 otherwise (default 1)
 %          .analyze_tuned_elcs_only      - 1 to filter by tuning_param < tuning_alpha, 0 otherwise (default 0)
@@ -41,6 +42,7 @@ if nargin < 3 || isempty(op)
 end
 
 field_default('op', 'resptab_varname', 'events');
+field_default('op', 'subs_to_plot', {});
 field_default('op', 'regions_to_plot', {});
 field_default('op', 'analyze_responsive_elcs_only', 1);
 field_default('op', 'analyze_tuned_elcs_only', 0);
@@ -60,7 +62,6 @@ field_default('op', 'errorbar_alpha', 0.20);
 field_default('op', 'newfig', 1);
 field_default('op', 'trace_width', 1.5);
 field_default('op', 'row_col_ratio', 4/3);
-field_default('op', 'resp_signal', 'hg');
 
 varname = op.resptab_varname;
 
@@ -75,7 +76,16 @@ if ~ismember(varname, subs.Properties.VariableNames)
         'Variable "%s" not found in subs table.', varname);
 end
 
-%% 3. Filter Electrodes (Responsivity & Tuning)
+%% 3. Filter Electrodes (Subject, Responsivity & Tuning)
+if ~isempty(op.subs_to_plot)
+    if ~iscell(op.subs_to_plot)
+        op.subs_to_plot = cellstr(string(op.subs_to_plot));
+    end
+    req_subs = string(op.subs_to_plot);
+    resp = resp(ismember(string(resp.sub), req_subs), :);
+    subs = subs(ismember(string(subs.sub), req_subs), :);
+end
+
 if op.analyze_responsive_elcs_only
     if ismember('rspv', resp.Properties.VariableNames)
         resp = resp(logical(resp.rspv), :);
