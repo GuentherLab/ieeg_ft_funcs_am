@@ -102,6 +102,11 @@ function [sync_out, op_out] = sync_audio_and_annot(sync_in, op)
 %                                     (s) around Stage 1 global lag when unseeded.
 %   op.inlier_tol_ms             : (default: 20) Residual threshold (ms) for
 %                                  counting a Stage 2 window as an inlier.
+%   op.max_file_work_time_minutes: (default: 60) Maximum wall-clock time
+%                                  (minutes) allowed for automated alignment
+%                                  of a single moving/master pair. If
+%                                  exceeded, the automated attempt is
+%                                  aborted and marked as failed.
 %
 %   --- Quality Control (QC) Cutoffs & Plotting ---
 %   op.qc_min_corr               : (default: 0.25) Minimum median active-window
@@ -130,10 +135,10 @@ function [sync_out, op_out] = sync_audio_and_annot(sync_in, op)
 % OUTPUTS:
 %   sync_out : Updated sync table with 'starts', 'ends', 'duration' (in GTC
 %              seconds since midnight, inserted immediately after the last
-%              grouping column for synced files and their masters) plus
-%              'warpfactor', 'offset', and QC metric columns ('sync_status',
-%              'r_median', 'clock_drift_ppm', 'landmark_err_t1_ms',
-%              'landmark_err_t2_ms').
+%              grouping column for synced files and all masters) plus
+%              'mat_file' (filename only for master rows), 'warpfactor',
+%              'offset', and QC metric columns ('sync_status', 'r_median',
+%              'clock_drift_ppm', 'landmark_err_t1_ms', 'landmark_err_t2_ms').
 %   op_out   : Options struct populated with all defaults used.
 
 %% 1. Parse Options & Load Sync Table
@@ -200,14 +205,10 @@ for g = 1:n_groups
     master_idx = g_rows(is_master);
     moving_indices = g_rows(~is_master);
 
-    % Set master relative clock parameters (GTC starts/ends/duration filled if >=1 moving file syncs)
+    % Set master relative clock parameters
     sync_out.warpfactor(master_idx)  = 1;
     sync_out.offset(master_idx)      = 0;
     sync_out.sync_status{master_idx} = 'master';
-
-    if isempty(moving_indices)
-        continue;
-    end
 
     % Resolve master audio file
     master_path = resolve_media_path(sync_tbl, master_idx, sync_source_dir);
@@ -224,12 +225,12 @@ for g = 1:n_groups
         continue;
     end
 
-    % Lazy-load conditioned master audio & GTC start time only when needed
+    % Lazy-load conditioned master audio when needed; GTC timing always populated below
     master_audio_loaded = false;
-    group_has_synced_moving = false;
     y_mas = [];
     mas_dur = NaN;
     mas_gtc_start = NaN;
+    master_mat_path = '';
 
     for m_idx = moving_indices(:)'
         mov_disp = get_display_filename(sync_tbl, m_idx);
@@ -308,8 +309,8 @@ for g = 1:n_groups
         % Run two-stage audio alignment (in master-file-relative time)
         res = align_audio_pair(y_mas, y_mov, op_out, landmarks);
 
-        % Save/display diagnostic QC figure
-        if op_out.qc_save_figs || is_true_flag(op_out.show_qc_figs)
+        % Save/display diagnostic QC figure (skipped on timeout)
+        if ~res.timed_out && (op_out.qc_save_figs || is_true_flag(op_out.show_qc_figs))
             if ~isfolder(op_out.qc_figs_savedir)
                 mkdir(op_out.qc_figs_savedir);
             end
@@ -356,11 +357,19 @@ for g = 1:n_groups
                 else
                     fail_reason = sprintf('Failed audio QC (%s) and user rejected manual fallback', ...
                         strjoin(res.qc_fail_reasons, '; '));
-                    sync_out.sync_status{m_idx} = 'failed_qc';
+                    if res.timed_out
+                        sync_out.sync_status{m_idx} = 'failed_timeout';
+                    else
+                        sync_out.sync_status{m_idx} = 'failed_qc';
+                    end
                 end
             else
                 fail_reason = sprintf('Failed audio QC (%s)', strjoin(res.qc_fail_reasons, '; '));
-                sync_out.sync_status{m_idx} = 'failed_qc';
+                if res.timed_out
+                    sync_out.sync_status{m_idx} = 'failed_timeout';
+                else
+                    sync_out.sync_status{m_idx} = 'failed_qc';
+                end
             end
         elseif landmarks.valid && (res.landmark_max_err_ms > op_out.qc_max_landmark_err_ms)
             % Prompt user when manual landmarks disagree with auto-alignment by >250 ms
@@ -408,7 +417,6 @@ for g = 1:n_groups
         sync_out.landmark_err_t2_ms(m_idx) = res.landmark_err_t2_ms;
 
         if align_success
-            group_has_synced_moving = true;
             final_drift_ppm = (final_w - 1) * 1e6;
 
             sync_out.warpfactor(m_idx)      = final_w;
@@ -464,8 +472,23 @@ for g = 1:n_groups
         end
     end
 
-    % Populate master file GTC starts, ends, duration ONLY if >=1 moving file in this group synced
-    if group_has_synced_moving && master_audio_loaded
+    % Always populate master file GTC starts, ends, duration if the master file exists
+    if ~master_audio_loaded
+        fprintf('\n[%s] Loading master GTC timing (no moving files synced): %s\n', g_label, master_disp);
+        ainfo_mas = audioinfo(master_path);
+        mas_dur = ainfo_mas.Duration;
+        [mas_gtc_start, master_mat_path] = resolve_master_gtc_start(master_path, op_out);
+        fprintf('[%s] Master GTC start: %.3f s (%s) from %s\n', ...
+            g_label, mas_gtc_start, format_sec_since_midnight(mas_gtc_start), master_mat_path);
+        master_audio_loaded = true;
+    end
+
+    if master_audio_loaded
+        if ~isempty(master_mat_path)
+            [~, mat_name, mat_ext] = fileparts(master_mat_path);
+            sync_out.mat_file{master_idx} = [mat_name, mat_ext];
+        end
+
         mas_end_gtc = mas_gtc_start + mas_dur;
         sync_out.starts(master_idx)   = mas_gtc_start;
         sync_out.ends(master_idx)     = mas_end_gtc;
@@ -501,11 +524,11 @@ end
 
 function sync_out = initialize_output_table(sync_tbl, grouping_cols)
 % Insert 'starts', 'ends', 'duration' immediately after the last grouping
-% column, and append warpfactor/offset/QC columns at the end.
+% column, and append mat_file/warpfactor/offset/QC columns at the end.
 n_rows = height(sync_tbl);
 
 timing_names = {'starts', 'ends', 'duration'};
-extra_names  = {'warpfactor', 'offset', 'sync_status', 'r_median', ...
+extra_names  = {'mat_file', 'warpfactor', 'offset', 'sync_status', 'r_median', ...
                 'clock_drift_ppm', 'landmark_err_t1_ms', 'landmark_err_t2_ms'};
 
 drop_existing = intersect(sync_tbl.Properties.VariableNames, [timing_names, extra_names], 'stable');
@@ -526,6 +549,7 @@ timing_tbl = table(nan(n_rows, 1), nan(n_rows, 1), nan(n_rows, 1), ...
     'VariableNames', timing_names);
 
 extra_tbl = table( ...
+    repmat({''}, n_rows, 1), ...
     nan(n_rows, 1), ...
     nan(n_rows, 1), ...
     repmat({'unprocessed'}, n_rows, 1), ...
@@ -654,6 +678,7 @@ defaults = struct( ...
     'fine_search_rad_seeded_sec', 0.5, ...
     'fine_search_rad_unseeded_sec', 1.5, ...
     'inlier_tol_ms', 20, ...
+    'max_file_work_time_minutes', 60, ...
     'qc_min_corr', 0.25, ...
     'qc_min_peak_z', 6.0, ...
     'qc_min_inlier_frac', 0.50, ...
@@ -1187,6 +1212,11 @@ end
 
 % -------------------------------------------------------------------------
 function res = align_audio_pair(y_mas, y_mov, op, landmarks)
+pair_timer = tic;
+max_work_sec = op.max_file_work_time_minutes * 60;
+timed_out = false;
+elapsed_sec = 0;
+
 fs = op.target_fs;
 n_mas = numel(y_mas);
 n_mov = numel(y_mov);
@@ -1252,6 +1282,14 @@ t_mas_pts = [];
 r_win_pts = [];
 
 for k = 1:numel(centers_mov)
+    if isfinite(max_work_sec) && toc(pair_timer) >= max_work_sec
+        timed_out = true;
+        elapsed_sec = toc(pair_timer);
+        fprintf('  -> TIMEOUT: Exceeded %.1f min limit during Stage 2 (window %d/%d).\n', ...
+            op.max_file_work_time_minutes, k, numel(centers_mov));
+        break;
+    end
+
     c_mov = centers_mov(k);
     idx1_mov = c_mov - half_w;
     idx2_mov = idx1_mov + win_n - 1;
@@ -1301,6 +1339,10 @@ for k = 1:numel(centers_mov)
     r_win_pts(end+1, 1) = r_max;   %#ok<AGROW>
 end
 
+if ~timed_out
+    elapsed_sec = toc(pair_timer);
+end
+
 % Fit linear clock model: t_mas = w * t_mov + offset
 n_active = numel(t_mov_pts);
 if n_active >= 2
@@ -1340,6 +1382,10 @@ else
 end
 
 fail_reasons = {};
+if timed_out
+    fail_reasons{end+1} = sprintf('timed out after %.1f min (limit: %.1f min)', ...
+        elapsed_sec / 60, op.max_file_work_time_minutes);
+end
 if r_median < op.qc_min_corr
     fail_reasons{end+1} = sprintf('r_median=%.3f < %.3f', r_median, op.qc_min_corr);
 end
@@ -1374,6 +1420,8 @@ res = struct( ...
     'landmark_max_err_ms', max_err_ms, ...
     'audio_qc_passed', isempty(fail_reasons), ...
     'qc_fail_reasons', {fail_reasons}, ...
+    'timed_out', timed_out, ...
+    'elapsed_sec', elapsed_sec, ...
     't_mov_pts', t_mov_pts, ...
     't_mas_pts', t_mas_pts, ...
     'r_win_pts', r_win_pts, ...
