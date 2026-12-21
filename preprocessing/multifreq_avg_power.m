@@ -23,14 +23,15 @@ param.wavpow = cell(nparams,1); % we will store wavpow for each param here, then
 
 for iparam = 1:nparams
 
-    el_type = strip(param.electrode_type{iparam});
     wav_width = param.wav_width(iparam);
     
-    %selecting channels
+    % selecting channels if param specified elc type; if not, include all chans
     cfg1=[];
-    cfg1.channel = [el_type,'_*'];
+    if  ismember('electrode_type', param.Properties.VariableNames)
+        el_type = strip(param.electrode_type{iparam});
+        cfg1.channel = [el_type,'_*'];
+    end
     D_eltype = ft_selectdata(cfg1,D_in);
-
 
     if ~isempty(D_eltype.label)
     
@@ -113,11 +114,6 @@ for iparam = 1:nparams
 
     param.wavpow{iparam} = D_avg_pow_eltype; % add to master table
     clear D_eltype D_multifreq_eltype D_avg_pow med_pow normed_pow nans_orig_this_trial
-
-
-
-%     elseif isempty(D_eltype.label)
-%         D_avg_pow_eltype = []; % channel type listed in param.electrode_type not found in D_in.label
 
     end
 end
