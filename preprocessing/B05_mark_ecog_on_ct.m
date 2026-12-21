@@ -1,4 +1,3 @@
-%% 
 function mark_ecog_on_ct()
 % mark_ecog_on_ct
 % Interactive GUI for manually marking ECoG electrode locations on a CT scan (.nii) in 3-D.
