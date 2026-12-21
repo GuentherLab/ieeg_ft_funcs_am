@@ -67,7 +67,20 @@ DISFL = [
     dict(abbr='prol', key='p', name='prolongation (SLD)', color=(0.10, 0.60, 0.20)),
     dict(abbr='bl',   key='b', name='block (SLD)',        color=(0.15, 0.35, 0.90)),
     dict(abbr='td',   key='t', name='typical disfluency', color=(0.95, 0.78, 0.05)),
+    # >>> CHANGE [UNC]: new event type "uncategorized", keyboard shortcut U.
+    # It has no special behaviour: it is never linked to a fluent word / resolution.
+    dict(abbr='unc',  key='u', name='uncategorized', color=(0.55, 0.38, 0.20)),
+    # <<< CHANGE
+    # >>> CHANGE [NSS]: new event type "non_subject_speech", keyboard shortcut S (N is already Notes).
+    # Same as uncategorized: no special behaviour, use its Notes as the comment.
+    dict(abbr='nss',  key='s', name='non-subject speech', color=(0.25, 0.60, 0.65)),
+    # <<< CHANGE
 ]
+# >>> CHANGE [UNC + NSS]: types that are never linked to a fluent word, with their saved labels
+UNC = 'unc'
+NSS = 'nss'
+NOLINK = {UNC: 'uncategorized', NSS: 'non_subject_speech'}
+# <<< CHANGE
 ERRS = [
     dict(abbr='er-os', name='omitted sound'),
     dict(abbr='er-ow', name='omitted word'),
@@ -105,6 +118,15 @@ CACHE_MAX_S = 60       # longest highlight kept in memory for smooth looping (s)
 CACHE_MAX_MB = 1200    # memory cap for that (MB)
 NAN = float('nan')
 
+# >>> CHANGE [HEIGHT]: layout of the timeline. Tweak these numbers to taste.
+TEXT_ROW_LINES = 1.8   # height of the 4 text strips (transcript, disfl/error, target word, notes), in text lines
+SPEC_STRETCH = 75      # share of the free height given to the spectrogram ...
+WAVE_STRETCH = 25      # ... and to the waveform (the text strips have a fixed height)
+LABEL_COL_W = 78       # width of the horizontal panel-name column on the left (px)
+AXIS_W = 46            # width of the tick axis (frequency values on the spectrogram) (px)
+OVERVIEW_H = 36        # height of the overview strip (px)
+# <<< CHANGE
+
 
 def qc(rgb, a=1.0):
     r, g, b = [min(1.0, max(0.0, float(v))) for v in rgb]
@@ -133,6 +155,9 @@ class Ev:
     uid: int = 0
     link: int = 0          # uid of the fluent word a disfl / error resolves to
     tok: int = 0           # uid of the transcript piece the event sits on
+    # >>> CHANGE [TARGET]: free-form target word, typed on the new "Target word" strip
+    target: str = ''
+    # <<< CHANGE
 
 
 def fmt_time(t):
@@ -1104,7 +1129,10 @@ class EventPicker(QtWidgets.QDialog):
         f.setPointSize(f.pointSize() + 1)
         t.setFont(f)
         v.addWidget(t)
-        v.addWidget(QtWidgets.QLabel('Tick one or more (keys R P B T and 1-6), then Enter.'))
+        # >>> CHANGE [UNC]: U added to the list of keys
+        v.addWidget(QtWidgets.QLabel('Tick one or more (keys %s and 1-6), then Enter.'
+                                     % ' '.join(d['key'].upper() for d in DISFL)))
+        # <<< CHANGE
         self.cbx = []
         h = QtWidgets.QLabel('<b>Disfluency</b>')
         v.addWidget(h)
@@ -1217,6 +1245,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.group_u = 0
         self.expanded = set()
         self.unresolved_open = False
+        self.nolink_open = {}            # >>> CHANGE [UNC + NSS]: which "(uncategorized)" / "(non-subject speech)" groups are open
         self.lane_of = []
         self.nlane_p = 1
         self.nlane_e = 1
@@ -1288,32 +1317,23 @@ class MainWindow(QtWidgets.QMainWindow):
             self.commit_edit()
         fn()
 
+    # >>> CHANGE [HEIGHT + FIX]: the text strips now have a fixed height, so only the spectrogram (row 0)
+    # and the waveform (row 1) share the stretch. Also removed the line at the end of this method that
+    # called itself again, which recursed forever (RecursionError) when "max" was clicked.
     def _apply_spectro_stretch(self):
-        """Applies the correct layout stretches based on maximized and pop-out states."""
+        """Gives the spectrogram a bigger (maximized) or its usual share of the timeline height."""
+        lay = self.glw.ci.layout
         if self.spectro_maximized:
-            # MAXIMIZED: Steal space from other pyqtgraph timelines
-            self.glw.ci.layout.setRowStretchFactor(0, 200) # Spectrogram gets massive stretch
-            self.glw.ci.layout.setRowStretchFactor(1, 10)  # wave
-            self.glw.ci.layout.setRowStretchFactor(2, 10)  # trans
-            self.glw.ci.layout.setRowStretchFactor(3, 10)  # de
-            self.glw.ci.layout.setRowStretchFactor(4, 10)  # notes
-            
-            # If the video is docked (top layout exists), shrink the top panels heavily
-            if self.pop is None:
-                self.left_layout.setStretchFactor(self.top, 5) 
+            lay.setRowStretchFactor(0, 200)        # spectrogram
+            lay.setRowStretchFactor(1, 10)         # waveform
+            if self.pop is None:                   # video docked: shrink the top row heavily
+                self.left_layout.setStretchFactor(self.top, 5)
         else:
-            # MINIMIZED: Restore original baseline stretches
-            self.glw.ci.layout.setRowStretchFactor(0, 50)
-            self.glw.ci.layout.setRowStretchFactor(1, 25)
-            self.glw.ci.layout.setRowStretchFactor(2, 18)
-            self.glw.ci.layout.setRowStretchFactor(3, 28)
-            self.glw.ci.layout.setRowStretchFactor(4, 22)
-            
-            # If video is docked, restore the normal top panel stretch
+            lay.setRowStretchFactor(0, SPEC_STRETCH)
+            lay.setRowStretchFactor(1, WAVE_STRETCH)
             if self.pop is None:
                 self.left_layout.setStretchFactor(self.top, 40)
-
-        self._apply_spectro_stretch()
+    # <<< CHANGE
 
     def toggle_spectro(self):
         """Toggles the spectrogram between minimized and maximized states."""
@@ -1412,7 +1432,7 @@ class MainWindow(QtWidgets.QMainWindow):
             QPushButton:hover { background: #e0e0e0; }
         """)
         # Position it right above the 'Freq (Hz)' label
-        self.btn_spec_toggle.move(8, 8)  
+        self.btn_spec_toggle.move(8, 30)   # >>> CHANGE [LABELS]: below the 'Freq (Hz)' label, which now sits horizontally
         self.btn_spec_toggle.clicked.connect(self.toggle_spectro)
         
         self.spectro_maximized = False
@@ -1420,40 +1440,56 @@ class MainWindow(QtWidgets.QMainWindow):
         self.glw.setBackground(qc(BG))
         self.glw.setFocusPolicy(Qt.StrongFocus)
         left.addWidget(self.glw, 46)
-        specs = [('spec', '', 'Freq (Hz)', 50), ('wave', '', 'Amp', 25),
-                 ('trans', 'transcript', 'Transcript', 18), ('de', 'disferr', 'Disfl/Error', 28),
-                 ('notes', 'notes', 'Notes', 22)]
+        # >>> CHANGE [TARGET + HEIGHT + LABELS]: rows are now spectrogram, waveform, transcript,
+        # disfl/error, TARGET WORD (new), notes, overview. The 4 text strips have a fixed height of
+        # TEXT_ROW_LINES lines so the spectrogram gets the space. Panel names now sit horizontally in
+        # their own column (col 0): the old rotated axis labels did not fit in the short rows.
+        # The "Time (s)" axis title under Notes was dropped to save height (tick values stay).
+        specs = [('spec', '', 'Freq (Hz)', SPEC_STRETCH), ('wave', '', 'Amp', WAVE_STRETCH),
+                 ('trans', 'transcript', 'Transcript', 0), ('de', 'disferr', 'Disfl/Error', 0),
+                 ('target', 'target', 'Target word', 0), ('notes', 'notes', 'Notes', 0)]
+        text_h = int(round(QFontMetrics(QFont()).height() * TEXT_ROW_LINES)) + 4
+        lay = self.glw.ci.layout
+        lay.setColumnFixedWidth(0, LABEL_COL_W)
         self.vbs = {}
         for i, (name, panel, label, stretch) in enumerate(specs):
             vb = StripBox(self, panel, name)
             pi = pg.PlotItem(viewBox=vb)
             pi.hideButtons()
             pi.setMenuEnabled(False)
-            pi.setLabel('left', label)
             ax = pi.getAxis('left')
-            ax.setWidth(72)
+            ax.setWidth(AXIS_W)
             if name != 'spec':
                 ax.setStyle(showValues=False, tickLength=0)
             if name != 'notes':
                 pi.hideAxis('bottom')
-            else:
-                pi.setLabel('bottom', 'Time (s)')
             vb.setBackgroundColor('w')
             vb.setBorder(pg.mkPen((40, 40, 40)))
             vb.disableAutoRange()
             vb.setDefaultPadding(0)
-            self.glw.addItem(pi, row=i, col=0)
-            self.glw.ci.layout.setRowStretchFactor(i, stretch)
+            lab = pg.LabelItem(label, justify='right', size='9pt', color='k')
+            self.glw.addItem(lab, row=i, col=0)
+            self.glw.addItem(pi, row=i, col=1)
+            if stretch:
+                lay.setRowStretchFactor(i, stretch)
+            else:
+                h = text_h + (22 if name == 'notes' else 0)     # Notes also carries the time axis
+                pi.setMinimumHeight(h)
+                pi.setMaximumHeight(h)
+                lab.setMaximumHeight(h)
+                lay.setRowStretchFactor(i, 0)
             self.vbs[name] = vb
             if i > 0:
                 vb.setXLink(self.vbs['spec'])
-        self.glw.ci.layout.setVerticalSpacing(2)
+        lay.setVerticalSpacing(2)
         self.vb_spec, self.vb_wave = self.vbs['spec'], self.vbs['wave']
         self.vb_trans, self.vb_de, self.vb_notes = self.vbs['trans'], self.vbs['de'], self.vbs['notes']
-        for name, yr in (('wave', (-1, 1)), ('trans', (0, 1)), ('de', (0, 1)), ('notes', (0, 1)),
-                         ('spec', (0, 5000))):
+        self.vb_target = self.vbs['target']
+        for name, yr in (('wave', (-1, 1)), ('trans', (0, 1)), ('de', (0, 1)), ('target', (0, 1)),
+                         ('notes', (0, 1)), ('spec', (0, 5000))):
             self.vbs[name].yr = yr
             self.vbs[name].setYRange(*yr, padding=0)
+        # <<< CHANGE
         self.spec_img = pg.ImageItem()
         self.spec_img.setZValue(-10)
         lut = np.repeat(np.arange(255, -1, -1, dtype=np.uint8)[:, None], 3, axis=1)
@@ -1497,36 +1533,41 @@ class MainWindow(QtWidgets.QMainWindow):
         self.box.setStyleSheet('background:white;color:black;border:2px solid #333;font-size:13px;')
         self.box.returnPressed.connect(lambda: self.cb(self.commit_box))
 
-        # ---- view row ----
-        row = QtWidgets.QHBoxLayout()
-        self.view_lbl = QtWidgets.QLabel('')
-        row.addWidget(self.view_lbl, 1)
-        row.addWidget(QtWidgets.QLabel('Show from'))
+        # >>> CHANGE [ROWS]: the separate row under the timeline ("View: ... Show from ... to ... Go")
+        # was removed to save height. The From / To / Go boxes moved into the Navigate row below, and the
+        # "View: ..." text is now their tooltip (hover over them).
+        self.view_lbl = QtWidgets.QLabel('')      # kept (not shown) so refresh_view can still set it
         self.edt_from = QtWidgets.QLineEdit()
         self.edt_to = QtWidgets.QLineEdit()
         for e, tag in ((self.edt_from, 'from'), (self.edt_to, 'to')):
-            e.setFixedWidth(90)
+            e.setFixedWidth(84)
             e.setAlignment(Qt.AlignCenter)
             e.setToolTip('Time (seconds, m:ss or 2m30) - type, Enter')
             e.returnPressed.connect(lambda t=tag: self.cb(lambda: self.apply_time_fields(t)))
-        row.addWidget(self.edt_from)
-        row.addWidget(QtWidgets.QLabel('to'))
-        row.addWidget(self.edt_to)
         self.btn_go = self._btn('Go', lambda: self.apply_time_fields(''),
-                                'Show the time frame typed in the From / To boxes', row)
-        left.addLayout(row)
+                                'Show the time frame typed in the From / To boxes')
+        # <<< CHANGE
 
         # ---- overview ----
+        # >>> CHANGE [LABELS + ROWS]: the overview is now the last row of the timeline itself, with the
+        # same horizontal label column, so it lines up with the strips and needs no rotated label.
         self.ov_vb = OverviewBox(self)
-        self.ovw = pg.PlotWidget(viewBox=self.ov_vb)
-        self.ovw.setBackground(qc(BG))
-        self.ovw.setFixedHeight(52)
-        self.ovw.hideButtons()
-        self.ovw.getPlotItem().setMenuEnabled(False)
-        self.ovw.getPlotItem().hideAxis('bottom')
-        self.ovw.getPlotItem().setLabel('left', 'Overview')
-        self.ovw.getAxis('left').setWidth(72)
-        self.ovw.getAxis('left').setStyle(showValues=False, tickLength=0)
+        ov_pi = pg.PlotItem(viewBox=self.ov_vb)
+        ov_pi.hideButtons()
+        ov_pi.setMenuEnabled(False)
+        ov_pi.hideAxis('bottom')
+        ov_pi.getAxis('left').setWidth(AXIS_W)
+        ov_pi.getAxis('left').setStyle(showValues=False, tickLength=0)
+        ov_pi.setMinimumHeight(OVERVIEW_H)
+        ov_pi.setMaximumHeight(OVERVIEW_H)
+        ov_row = len(specs)
+        ov_lab = pg.LabelItem('Overview', justify='right', size='9pt', color='k')
+        ov_lab.setMaximumHeight(OVERVIEW_H)
+        self.glw.addItem(ov_lab, row=ov_row, col=0)
+        self.glw.addItem(ov_pi, row=ov_row, col=1)
+        lay.setRowStretchFactor(ov_row, 0)
+        self.ovw = ov_pi
+        # <<< CHANGE
         self.ov_vb.setBackgroundColor('w')
         self.ov_vb.setBorder(pg.mkPen((40, 40, 40)))
         self.ov_vb.disableAutoRange()
@@ -1542,7 +1583,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.ov_vb.addItem(self.ov_rect, ignoreBounds=True)
         self.ov_cur = pg.InfiniteLine(angle=90, pen=pg.mkPen(qc(CUR_COLOR), width=1.2))
         self.ov_vb.addItem(self.ov_cur, ignoreBounds=True)
-        left.addWidget(self.ovw)
 
         # ---- navigation row ----
         nav = QtWidgets.QHBoxLayout()
@@ -1561,6 +1601,14 @@ class MainWindow(QtWidgets.QMainWindow):
         nav.addWidget(self.chk_loop)
         self.btn_play = self._btn('Play (Space)', self.toggle_play, 'Play / pause the highlight (Space)', nav)
         nav.addStretch()
+        # >>> CHANGE [ROWS]: time boxes moved here from the removed row
+        nav.addWidget(QtWidgets.QLabel('Show'))
+        nav.addWidget(self.edt_from)
+        nav.addWidget(QtWidgets.QLabel('to'))
+        nav.addWidget(self.edt_to)
+        nav.addWidget(self.btn_go)
+        nav.addSpacing(12)
+        # <<< CHANGE
         nav.addWidget(QtWidgets.QLabel('Contrast'))
         self.sld = QtWidgets.QSlider(Qt.Horizontal)
         self.sld.setRange(0, 80)
@@ -1598,7 +1646,7 @@ class MainWindow(QtWidgets.QMainWindow):
         ev_gb = QtWidgets.QGroupBox('Fluent events (click to open)')
         ev_l = QtWidgets.QVBoxLayout(ev_gb)
         self.tree = QtWidgets.QTreeWidget()
-        self.tree.setHeaderLabels(['Start', 'End', 'Fluent event', 'Notes'])
+        self.tree.setHeaderLabels(['Start', 'End', 'Fluent event', 'Target', 'Notes'])   # >>> CHANGE [TARGET]
         self.tree.setFocusPolicy(Qt.NoFocus)
         self.tree.setRootIsDecorated(True)
         self.tree.setIndentation(12)
@@ -1642,6 +1690,8 @@ class MainWindow(QtWidgets.QMainWindow):
             'Word: highlight + Enter = fluent event selected.',
             'Part: highlight + Enter = tick type(s), Enter.',
             'W = whole episode. Esc = done. N = notes.',
+            'U = uncategorized, S = non-subject speech.',          # >>> CHANGE [UNC + NSS]
+            'Target word: double-click highlight on its strip.',   # >>> CHANGE [TARGET]
             'Zoom: Cmd/Ctrl + / -.  Z = highlight, A = all.',
             'Contrast: [ less, ] more (or the slider).',
             'Space plays (L loop, 1-4 speed). F1 = help']))
@@ -1700,7 +1750,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if k == Qt.Key_F1:
             self.show_help()
             return True
-        letters = {Qt.Key_Space, Qt.Key_R, Qt.Key_B, Qt.Key_P, Qt.Key_T, Qt.Key_E, Qt.Key_F,
+        letters = {Qt.Key_Space, Qt.Key_R, Qt.Key_B, Qt.Key_P, Qt.Key_T, Qt.Key_U, Qt.Key_S, Qt.Key_E, Qt.Key_F,  # >>> CHANGE [UNC + NSS] Key_U, Key_S
                    Qt.Key_M, Qt.Key_W, Qt.Key_N, Qt.Key_Return, Qt.Key_Enter}
         if not self.loaded:
             if k in letters:
@@ -1848,6 +1898,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.events[j].end = self.events[k].end
 
     def link_for(self, k):
+        if self.events[k].cat in NOLINK:       # >>> CHANGE [UNC + NSS]: never linked
+            return 0
         fl = [i for i, e in enumerate(self.events) if e.kind == 'fluent']
         if not fl:
             return 0
@@ -1863,6 +1915,9 @@ class MainWindow(QtWidgets.QMainWindow):
     def relink_all(self):
         for j, e in enumerate(self.events):
             if e.kind in ('disfl', 'error'):
+                if e.cat in NOLINK:            # >>> CHANGE [UNC + NSS]: never linked to a fluent word
+                    e.link = 0
+                    continue
                 if e.link > 0 and self.find_uid(e.link) is not None:
                     continue
                 e.link = self.link_for(j)
@@ -1988,7 +2043,7 @@ class MainWindow(QtWidgets.QMainWindow):
                         pref.append(c)
             if not pref:
                 pref = cand
-        elif panel == 'notes':
+        elif panel in ('notes', 'target'):     # >>> CHANGE [TARGET]
             pref = hit
         else:
             pref = [i for i in hit if kind(i) not in ('trans', 'fluent')]
@@ -2063,7 +2118,7 @@ class MainWindow(QtWidgets.QMainWindow):
         txt = ''
         if tk is not None and kind != 'error':
             txt = token_word(self.events[tk].transcript)
-        lk = self.group_u if (self.group_u > 0 and kind in ('disfl', 'error')) else 0
+        lk = self.group_u if (self.group_u > 0 and kind in ('disfl', 'error') and cat not in NOLINK) else 0  # >>> CHANGE [UNC + NSS]
         k = self.new_event(a, b, kind, cat, txt, lk)
         if tk is not None:
             self.events[k].tok = self.events[tk].uid
@@ -2157,6 +2212,16 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.events[f].notes:
             parts.append(self.events[f].notes)
         return '; '.join(parts)
+
+    # >>> CHANGE [TARGET]: target word of a fluent event (its transcript piece's and its own)
+    def fluent_target(self, f):
+        parts = []
+        t = self.find_uid(self.events[f].tok)
+        for v in ((self.events[t].target if t is not None else ''), self.events[f].target):
+            if v and v not in parts:
+                parts.append(v)
+        return '; '.join(parts)
+    # <<< CHANGE
 
     # ======================= drawing ==========================================
     def _add(self, vb, item):
@@ -2271,6 +2336,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._rect(self.vb_notes, ev.start, ev.end, ty - 0.2, ty + 0.2, None, 1, col, lw)
                 self._text(self.vb_notes, tx0, ty, self.fit_text(ev.notes, self.vb_notes, ev, 8),
                            (0, 0, 0), 8)
+            # >>> CHANGE [TARGET]: draw target words on their own strip, like notes
+            if ev.target:
+                self._rect(self.vb_target, ev.start, ev.end, 0.08, 0.92, None, 1, col, lw)
+                self._text(self.vb_target, tx0, 0.5, self.fit_text(ev.target, self.vb_target, ev, 9),
+                           (0, 0, 0), 9)
+            # <<< CHANGE
         for k in self.focus_set():
             ev = self.events[k]
             if ev.end < vS or ev.start > vE:
@@ -2369,6 +2440,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 L.append('')
             L.append('Notes:  (N to edit)')
             L.append(ev.notes or '(none)')
+            L.append('Target word:  (double-click on its strip)')   # >>> CHANGE [TARGET]
+            L.append(ev.target or '(none)')                         # >>> CHANGE [TARGET]
             u = self.group_uid(k)
             if u > 0:
                 L = self.group_lines(u) + L
@@ -2516,6 +2589,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.update_cursor_graphics()
         self.view_lbl.setText('View: %s - %s  (%.2f s wide)' % (fmt_time(self.viewS), fmt_time(self.viewE),
                                                                self.viewE - self.viewS))
+        # >>> CHANGE [ROWS]: the view text now shows when hovering over the time boxes
+        for e in (self.edt_from, self.edt_to):
+            e.setToolTip(self.view_lbl.text() + '\nType a time (seconds, m:ss or 2m30), Enter')
+        # <<< CHANGE
         self.sync_time_fields(self.viewS, self.viewE)
 
     # ======================= view / zoom ======================================
@@ -2721,7 +2798,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.commit_edit()
         in_hl = self.has_sel() and self.sel_s <= t <= self.sel_e
         if in_hl:
-            if panel == 'notes':
+            if panel in ('notes', 'target'):    # >>> CHANGE [TARGET]: target strip works like notes
                 if self.cur is not None and self.cur < len(self.events):
                     k = self.cur
                 else:
@@ -2729,10 +2806,11 @@ class MainWindow(QtWidgets.QMainWindow):
                     if k is None:
                         k = self.event_at_time(t, 'notes', y)
                 if k is None:
-                    self.set_status('Nothing here to attach notes to yet - double-click the highlight on the '
-                                    'spectrogram or Transcript strip to type its transcript first.', 'warn')
+                    self.set_status('Nothing here to attach %s to yet - double-click the highlight on the '
+                                    'spectrogram or Transcript strip to type its transcript first.'
+                                    % ('notes' if panel == 'notes' else 'a target word'), 'warn')
                     return
-                self.start_editing(k, 'notes')
+                self.start_editing(k, panel)     # >>> CHANGE [TARGET]
                 return
             if self.group_u > 0:
                 self.exit_group()
@@ -2746,7 +2824,7 @@ class MainWindow(QtWidgets.QMainWindow):
         idx = self.event_at_time(t, panel, y)
         if idx is None or not panel:
             return
-        self.start_editing(idx, 'notes' if panel == 'notes' else 'text')
+        self.start_editing(idx, panel if panel in ('notes', 'target') else 'text')   # >>> CHANGE [TARGET]
 
     def on_right(self, panel, t, y, screen_pos):
         self.commit_edit()
@@ -3383,7 +3461,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.commit_box()
         k = self.cur
         ev = self.events[k]
-        if panel == 'notes' or ev.kind == 'error':
+        if panel == 'target':                  # >>> CHANGE [TARGET]
+            self.box_kind, fld = 'target', 'target'
+        elif panel == 'notes' or ev.kind == 'error':
             self.box_kind, fld = 'notes', 'notes'
         else:
             self.box_kind = 'transcript' if ev.kind == 'trans' else 'detext'
@@ -3398,13 +3478,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.box.setFocus()
         self.box.end(False)
         self.set_status('Typing the %s for %s - Enter saves, Esc cancels.'
-                        % ('notes' if fld == 'notes' else 'text', self.event_label(k)))
+                        % ({'notes': 'notes', 'target': 'target word'}.get(fld, 'text'), self.event_label(k)))  # >>> CHANGE [TARGET]
 
     def position_box(self):
         if not self.editing:
             self.box.hide()
             return
-        vb = {'transcript': self.vb_trans, 'detext': self.vb_de, 'notes': self.vb_notes}[self.box_kind]
+        vb = {'transcript': self.vb_trans, 'detext': self.vb_de, 'notes': self.vb_notes,
+              'target': self.vb_target}[self.box_kind]     # >>> CHANGE [TARGET]
         if self.box_target == -1:
             if self.pending_new is None:
                 self.box.hide()
@@ -3463,7 +3544,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if target is None or target >= len(self.events):
             self.redraw_events()
             return
-        fld = 'notes' if self.box_kind == 'notes' else 'transcript'
+        fld = self.box_kind if self.box_kind in ('notes', 'target') else 'transcript'   # >>> CHANGE [TARGET]
         if getattr(self.events[target], fld) != s:
             self.push_undo()
             setattr(self.events[target], fld, s)
@@ -3513,11 +3594,34 @@ class MainWindow(QtWidgets.QMainWindow):
             self.set_status('%s copied. Start typing in a transcript / notes box first to insert it directly.' % sym)
 
     # ======================= events table =====================================
+    # >>> CHANGE [TARGET + UNC + NSS]: added a Target column, and uncategorized / non-subject speech
+    # events get their own groups instead of being listed as unresolved.
     def update_event_list(self):
         t = self.tree
         t.blockSignals(True)
         t.clear()
         E = self.events
+        NC = 5
+
+        def kid(j):
+            ch = QtWidgets.QTreeWidgetItem([fmt_time(E[j].start), fmt_time(E[j].end),
+                                            '%s  %s' % (self.event_code(j), E[j].cat),
+                                            one_line(E[j].target), one_line(E[j].notes)])
+            ch.setData(0, Qt.UserRole, ('child', j))
+            for c in range(NC):
+                ch.setBackground(c, QBrush(qc(mix(self.event_color(j), 0.45, 0.55))))
+            return ch
+
+        def group(label, kind, members, is_open):
+            it = QtWidgets.QTreeWidgetItem(['', '', '%s  (%d)' % (label, len(members)), '', ''])
+            it.setData(0, Qt.UserRole, (kind, -1))
+            for c in range(NC):
+                it.setBackground(c, QBrush(qc((0.92, 0.92, 0.92))))
+            t.addTopLevelItem(it)
+            for j in members:
+                it.addChild(kid(j))
+            it.setExpanded(is_open)
+
         fl = sorted([i for i, e in enumerate(E) if e.kind == 'fluent'], key=lambda i: E[i].start)
         self.expanded &= {E[i].uid for i in fl}
         selU = self.group_u if self.group_u > 0 else self.group_uid(self.cur)
@@ -3526,46 +3630,37 @@ class MainWindow(QtWidgets.QMainWindow):
             kids = sorted(self.linked_all(u), key=lambda i: E[i].start)
             lab = E[f].transcript + ('  (%d)' % len(kids) if kids else '')
             it = QtWidgets.QTreeWidgetItem([fmt_time(E[f].start), fmt_time(E[f].end), lab,
-                                            one_line(self.fluent_notes(f))])
+                                            one_line(self.fluent_target(f)), one_line(self.fluent_notes(f))])
             it.setData(0, Qt.UserRole, ('fluent', f))
             if u == selU:
-                for c in range(4):
+                for c in range(NC):
                     it.setBackground(c, QBrush(qc((0.80, 0.88, 1.0))))
             t.addTopLevelItem(it)
             for j in kids:
-                ch = QtWidgets.QTreeWidgetItem([fmt_time(E[j].start), fmt_time(E[j].end),
-                                                '%s  %s' % (self.event_code(j), E[j].cat), one_line(E[j].notes)])
-                ch.setData(0, Qt.UserRole, ('child', j))
-                for c in range(4):
-                    ch.setBackground(c, QBrush(qc(mix(self.event_color(j), 0.45, 0.55))))
-                it.addChild(ch)
+                it.addChild(kid(j))
             it.setExpanded(u in self.expanded)
-        orph = sorted([i for i, e in enumerate(E) if e.kind in ('disfl', 'error')
+        nolink = {c: sorted([i for i, e in enumerate(E) if e.kind == 'disfl' and e.cat == c],
+                            key=lambda i: E[i].start) for c in NOLINK}
+        orph = sorted([i for i, e in enumerate(E) if e.kind in ('disfl', 'error') and e.cat not in NOLINK
                        and (e.link <= 0 or self.find_uid(e.link) is None)], key=lambda i: E[i].start)
         if orph:
-            it = QtWidgets.QTreeWidgetItem(['', '', '(unresolved)  (%d)' % len(orph), ''])
-            it.setData(0, Qt.UserRole, ('unresolved', -1))
-            for c in range(4):
-                it.setBackground(c, QBrush(qc((0.92, 0.92, 0.92))))
-            t.addTopLevelItem(it)
-            for j in orph:
-                ch = QtWidgets.QTreeWidgetItem([fmt_time(E[j].start), fmt_time(E[j].end),
-                                                '%s  %s' % (self.event_code(j), E[j].cat), one_line(E[j].notes)])
-                ch.setData(0, Qt.UserRole, ('child', j))
-                for c in range(4):
-                    ch.setBackground(c, QBrush(qc(mix(self.event_color(j), 0.45, 0.55))))
-                it.addChild(ch)
-            it.setExpanded(self.unresolved_open)
-        if not fl and not orph:
-            it = QtWidgets.QTreeWidgetItem(['', '', '(no fluent events yet)', ''])
+            group('(unresolved)', 'unresolved', orph, self.unresolved_open)
+        for c, members in nolink.items():
+            if members:
+                group('(%s)' % self.disfl_name(c), 'nolink_' + c, members, self.nolink_open.get(c, False))
+        if not fl and not orph and not any(nolink.values()):
+            it = QtWidgets.QTreeWidgetItem(['', '', '(no fluent events yet)', '', ''])
             it.setData(0, Qt.UserRole, ('header', -1))
             t.addTopLevelItem(it)
         t.blockSignals(False)
+    # <<< CHANGE
 
     def on_tree_expand(self, item, open_):
         kind, k = item.data(0, Qt.UserRole)
         if kind == 'unresolved':
             self.unresolved_open = open_
+        elif kind.startswith('nolink_'):       # >>> CHANGE [UNC + NSS]
+            self.nolink_open[kind[7:]] = open_
         elif kind == 'fluent' and 0 <= k < len(self.events):
             u = self.events[k].uid
             if open_:
@@ -3583,6 +3678,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.commit_edit()
         if kind == 'unresolved':
             self.unresolved_open = not self.unresolved_open
+            self.update_event_list()
+            return
+        if kind.startswith('nolink_'):         # >>> CHANGE [UNC + NSS]
+            c = kind[7:]
+            self.nolink_open[c] = not self.nolink_open.get(c, False)
             self.update_event_list()
             return
         if k < 0 or k >= len(self.events):
@@ -4029,11 +4129,15 @@ class MainWindow(QtWidgets.QMainWindow):
         ]
         for d in DISFL:
             grp = 'typical disfluency (TD)' if d['abbr'] == 'td' else 'stuttering-like disfluency (SLD)'
+            if d['abbr'] in NOLINK:            # >>> CHANGE [UNC + NSS]
+                grp = NOLINK[d['abbr']]
             label = {
                 'rep': 'sld_repetition',
                 'td': 'typical_disfluency',
                 'bl': 'block',
                 'prol': 'prolongation',
+                'unc': 'uncategorized',        # >>> CHANGE [UNC]
+                'nss': 'non_subject_speech',   # >>> CHANGE [NSS]
             }.get(d['abbr'], d['abbr'])
             C.append([d['key'].upper(), label, d['name'], grp])
         for e in ERRS:
@@ -4041,8 +4145,10 @@ class MainWindow(QtWidgets.QMainWindow):
         return C
 
     def export_cells(self):
+        # >>> CHANGE [TARGET]: new target_word column (before notes)
         C = [['starts_file_relative', 'ends_file_relative', 'duration', 'fluent_event_id',
-              'transcript', 'type', 'error_type', 'preceding_disfluency', 'notes']]
+              'transcript', 'type', 'error_type', 'preceding_disfluency', 'target_word', 'notes']]
+        # <<< CHANGE
         E = self.events
         r3 = lambda x: round(x * 1000) / 1000
 
@@ -4058,6 +4164,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 'td': 'typical_disfluency',
                 'bl': 'block',
                 'prol': 'prolongation',
+                'unc': 'uncategorized',        # >>> CHANGE [UNC]
+                'nss': 'non_subject_speech',   # >>> CHANGE [NSS]
             }.get(event.cat.lower(), event.cat)
 
         def map_error_type(event):
@@ -4083,13 +4191,15 @@ class MainWindow(QtWidgets.QMainWindow):
 
             data_rows.append([
                 r3(E[f].start), r3(E[f].end), r3(E[f].end - E[f].start), n,
-                E[f].transcript, map_code(E[f], is_resolution), '', prec_disf, self.fluent_notes(f)
+                E[f].transcript, map_code(E[f], is_resolution), '', prec_disf,
+                self.fluent_target(f), self.fluent_notes(f)      # >>> CHANGE [TARGET]
             ])
 
             for j in connected:
                 data_rows.append([
                     r3(E[j].start), r3(E[j].end), r3(E[j].end - E[j].start), n,
-                    E[f].transcript, map_code(E[j]), map_error_type(E[j]), '', E[j].notes
+                    E[f].transcript, map_code(E[j]), map_error_type(E[j]), '',
+                    E[j].target, E[j].notes                      # >>> CHANGE [TARGET]
                 ])
 
         # 2. Extract unlinked/orphan disfluencies and errors
@@ -4098,7 +4208,9 @@ class MainWindow(QtWidgets.QMainWindow):
         for j in orph:
             data_rows.append([
                 r3(E[j].start), r3(E[j].end), r3(E[j].end - E[j].start), '',
-                '(unresolved)', map_code(E[j]), map_error_type(E[j]), '', E[j].notes
+                '' if E[j].cat in NOLINK else '(unresolved)',   # >>> CHANGE [UNC + NSS]
+                map_code(E[j]), map_error_type(E[j]), '',
+                E[j].target, E[j].notes                          # >>> CHANGE [TARGET]
             ])
 
         # 3. Extract standalone transcript segments that don't overlap a fluent word
@@ -4109,7 +4221,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 continue
             data_rows.append([
                 r3(E[t].start), r3(E[t].end), r3(E[t].end - E[t].start), '',
-                E[t].transcript, 'transcript', '', '', E[t].notes
+                E[t].transcript, 'transcript', '', '',
+                E[t].target, E[t].notes                          # >>> CHANGE [TARGET]
             ])
 
         data_rows.sort(key=lambda row: row[0])
@@ -4229,13 +4342,14 @@ class MainWindow(QtWidgets.QMainWindow):
         cS, cE = col('startsfilerelative'), col('endsfilerelative')
         cTyp, cTr, cId = col('type'), col('transcript'), col('fluenteventid')
         cEr, cN = col('errortype'), col('notes')
+        cTg = col('targetword')                # >>> CHANGE [TARGET]: target_word column
 
         if not cS or not cE or not cTyp:
             QtWidgets.QMessageBox.warning(self, 'Invalid file',
                                           'This file does not look like an annotation file.\n\nExpected columns: '
                                           'starts_file_relative, ends_file_relative, duration, '
                                           'fluent_event_id, transcript, type, error_type, '
-                                          'preceding_disfluency, notes.')
+                                          'preceding_disfluency, target_word, notes.')
             return None
 
         def cell(row, c):
@@ -4246,6 +4360,8 @@ class MainWindow(QtWidgets.QMainWindow):
             'typical_disfluency': 'td',
             'block': 'bl',
             'prolongation': 'prol',
+            'uncategorized': 'unc',            # >>> CHANGE [UNC]
+            'non_subject_speech': 'nss',       # >>> CHANGE [NSS]
         }
         err_map = {
             'omitted_sound': 'er-os',
@@ -4293,7 +4409,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
             R.append(SimpleNamespace(
                 row=i + 1, st=st, en=min(en, self.dur), typ=typ, tr=tr_val,
-                fid=to_num(cell(row, cId)), dc=dc, ec=ec, nt=to_str(cell(row, cN))
+                fid=to_num(cell(row, cId)), dc=dc, ec=ec, nt=to_str(cell(row, cN)),
+                tg=to_str(cell(row, cTg))      # >>> CHANGE [TARGET]
             ))
 
         if not R:
@@ -4308,6 +4425,10 @@ class MainWindow(QtWidgets.QMainWindow):
         has_tr = [bool(r.tr) for r in R]
 
         issues = []
+        # >>> CHANGE [TARGET]: the target_word column is expected; if missing, say so in the pop-up
+        if not cTg:
+            issues.append('- No target_word column: target words will be left empty.')
+        # <<< CHANGE
         if n_bad:
             issues.append('- %d row(s) with missing or invalid times were skipped.' % n_bad)
         if n_out:
@@ -4354,8 +4475,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         new = []
 
-        def mk(rr, kind, cat, tr, link):
-            e = Ev(rr.st, rr.en, kind, cat, tr, rr.nt, self.next_uid, link, 0)
+        def mk(rr, kind, cat, tr, link, target=''):       # >>> CHANGE [TARGET]
+            e = Ev(rr.st, rr.en, kind, cat, tr, rr.nt, self.next_uid, link, 0, target)
             self.next_uid += 1
             new.append(e)
             return e
@@ -4363,7 +4484,7 @@ class MainWindow(QtWidgets.QMainWindow):
         tx_spans = [(r.st, r.en) for r, t in zip(R, is_tx) if t]
         for r, t in zip(R, is_tx):
             if t:
-                mk(r, 'trans', '', r.tr, 0)
+                mk(r, 'trans', '', r.tr, 0, r.tg)              # >>> CHANGE [TARGET]
 
         id_map = {}
         for r, f in zip(R, is_fl):
@@ -4371,7 +4492,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 continue
             if not any(a <= r.st + 1e-6 and b >= r.en - 1e-6 for a, b in tx_spans):
                 mk(r, 'trans', '', r.tr, 0)
-            e = mk(r, 'fluent', '', norm_word_keep(r.tr), 0)
+            e = mk(r, 'fluent', '', norm_word_keep(r.tr), 0, r.tg)   # >>> CHANGE [TARGET]
             if not isnan(r.fid) and r.fid not in id_map:
                 id_map[r.fid] = e.uid
 
@@ -4379,10 +4500,12 @@ class MainWindow(QtWidgets.QMainWindow):
             if not (d or er):
                 continue
             lk = id_map.get(r.fid, 0) if not isnan(r.fid) else 0
+            if d and r.dc in NOLINK:           # >>> CHANGE [UNC + NSS]: never linked
+                lk = 0
             if d:
-                mk(r, 'disfl', r.dc, r.tr if DISFL_HAS_TRANSCRIPT else '', lk)
+                mk(r, 'disfl', r.dc, r.tr if DISFL_HAS_TRANSCRIPT else '', lk, r.tg)   # >>> CHANGE [TARGET]
             if er:
-                mk(r, 'error', r.ec, '', lk)
+                mk(r, 'error', r.ec, '', lk, r.tg)                                     # >>> CHANGE [TARGET]
 
         trs = [e for e in new if e.kind == 'trans']
         for e in new:
@@ -4471,6 +4594,14 @@ class MainWindow(QtWidgets.QMainWindow):
             '  selected disfluency changes its types.\n\n'
             'NOTES\n'
             '  Double-click a highlight on the Notes strip, or click an item and press N.\n\n'
+            # >>> CHANGE [TARGET + UNC + NSS]
+            'TARGET WORD\n'
+            '  Double-click a highlight on the Target word strip and type it. Saved in\n'
+            '  the target_word column.\n\n'
+            'UNCATEGORIZED / NON-SUBJECT SPEECH\n'
+            '  U = uncategorized, S = non-subject speech. Neither is linked to a fluent\n'
+            '  word; use N (notes) on them as a comment.\n\n'
+            # <<< CHANGE
             'ZOOM\n'
             '  Ctrl/Cmd + / - zoom (centred on the highlight), Z = fit highlight,\n'
             '  A = whole recording, mouse wheel scrolls, Ctrl/Cmd + wheel zooms.\n'
@@ -4516,6 +4647,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 ('K', 'Esc', 'Done with this word'),
                 ('K', 'R / P / B / T / E', 'Add a type straight away'),
                 ('K', 'N', 'Notes for the selected item'),
+                ('K', 'Double-click highlight on Target word', 'Type the target word'),   # >>> CHANGE [TARGET]
                 ('K', 'Double-click an item', 'Edit text'),
                 ('K', 'Right-click / 2-finger click', 'Menu'),
                 ('H', 'COLOURS')] + \
